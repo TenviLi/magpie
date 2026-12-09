@@ -207,11 +207,18 @@ func serveMCP(w http.ResponseWriter, r *http.Request, what, server string, limit
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
+	// the status the call asked for, 200 when it asked for none: a modern
+	// request the revision refuses is a 400, and one whose method isn't served
+	// here a 404 (mcpExchange.status, hub_modern.go)
+	status := x.status
+	if status == 0 {
+		status = http.StatusOK
+	}
 	if batch {
-		writeJSON(w, http.StatusOK, out)
+		writeJSON(w, status, out)
 		return
 	}
-	writeJSON(w, http.StatusOK, out[0])
+	writeJSON(w, status, out[0])
 }
 
 // searchMCPCall answers one request: its result, or its JSON-RPC error.

@@ -20,12 +20,19 @@ import (
 type mcpExchangeKey struct{}
 
 // mcpExchange is one POST's answer: canStream when the client takes an
-// event stream back for it, streamed once the stream has begun.
+// event stream back for it, streamed once the stream has begun, and status
+// when the answer isn't the 200 a result is written with.
 type mcpExchange struct {
 	w         http.ResponseWriter
 	canStream bool
 	mu        sync.Mutex
 	streamed  bool
+	// status is the HTTP status this answer is written with, 0 for 200: a
+	// modern request the revision refuses is a 400, and one whose method the
+	// hub doesn't implement a 404 (streamable-http's Server validation and
+	// Protocol Version Header, hub_modern.go). The call sets it, serveMCP
+	// reads it once it has the reply, both on the request's own goroutine.
+	status int
 }
 
 // send writes m as one event of the stream, beginning it.

@@ -989,17 +989,26 @@ func hubMeet(r *http.Request, agent string) {
 
 // hubMCPCall is one request's result, or the JSON-RPC error it is answered
 // with: the hub's methods, and server/discover for a client that never sent
-// `initialize`.
+// `initialize`. A 2026-07-28 request is checked against the revision before
+// any method runs (hub_modern.go).
 func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (result any, rpcErr map[string]any) {
+	modern := modernOf(r)
 	// the one point every method's result leaves by, so a method added later
 	// is not left without it: a 2026-07-28 client reads resultType on every
-	// result, and a client of the versions before it is given the result it
-	// always was (modernOf)
+	// result, and the cache fields on a list's (SEP-2549), while a client of
+	// the versions before it is given the result it always was
 	defer func() {
-		if rpcErr == nil && modernOf(m) {
-			result = withResultType(result)
+		if rpcErr != nil || !modern {
+			return
+		}
+		result = withResultType(result)
+		if m.Method == "tools/list" {
+			result = withCachingAttributes(result)
 		}
 	}()
+	if rpcErr = hubModernAnswer(r, m); rpcErr != nil {
+		return nil, rpcErr
+	}
 	switch m.Method {
 	case "initialize", "server/discover", "tools/list":
 		hubMeet(r, agent)
@@ -1112,7 +1121,7 @@ func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (result
 		}
 		return nil, map[string]any{"code": -32602, "message": "unknown tool " + p.Name + ": no MCP server switched on for " + HubAgentOf(agent) + " in magpie's Library gives it"}
 	}
-	return nil, map[string]any{"code": -32601, "message": "method not found: " + m.Method}
+	return nil, hubUnknownMethod(r, m)
 }
 
 // hubToolNamed is the tool name calls: one ts lists, or else a tool of a

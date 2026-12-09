@@ -21,8 +21,13 @@ import (
 const hubElsewhere = "192.0.2.7:4000"
 
 // hubModernMeta is the _meta a 2026-07-28 client puts on every request: the
-// revision it speaks, and who it is.
-const hubModernMeta = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"conformance","version":"1.0.0"}}`
+// revision it speaks, the capabilities it declares, and who it is.
+const hubModernMeta = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"conformance","version":"1.0.0"}}`
+
+// hubModernHeader is the header a 2026-07-28 client sends the same version
+// in: the hub reads a request's era from it, not from the body
+// (hub_modern.go).
+var hubModernHeader = []string{hubProtocolVersionHeader, mcpVersionModern}
 
 // hubDiscoverBody is a server/discover request of a modern client, which is
 // the first request a modern client sends.
@@ -94,7 +99,7 @@ func TestHubDiscoverServesTheRevision(t *testing.T) {
 	withHub(t, f)
 	h := lanGuard(New().Handler())
 
-	result, _ := hubResultOf(t, hubPost(h, "claude", here, hubDiscoverBody))
+	result, _ := hubResultOf(t, hubPost(h, "claude", here, hubDiscoverBody, hubModernHeader...))
 	var got struct {
 		ResultType        string         `json:"resultType"`
 		SupportedVersions []string       `json:"supportedVersions"`
@@ -157,7 +162,7 @@ func TestHubDiscoverNeedsNoHandshake(t *testing.T) {
 
 	// no initialize, no Mcp-Session-Id, and no _meta is needed for the
 	// answer itself to be a DiscoverResult
-	w := hubPost(h, "claude", here, hubDiscoverBody)
+	w := hubPost(h, "claude", here, hubDiscoverBody, hubModernHeader...)
 	if sid := w.Header().Get("Mcp-Session-Id"); sid != "" {
 		t.Errorf("server/discover was given a session: %q", sid)
 	}
@@ -174,7 +179,7 @@ func TestHubDiscoverNeedsNoHandshake(t *testing.T) {
 	// was by initialize: the Library gives it servers only once it knows
 	// the agent is there (hubMeet)
 	_, secrets := newCaller(t, "Laptop")
-	if w := hubPost(h, "claude", hubElsewhere, hubDiscoverBody, "Authorization", "Bearer "+secrets[0]); w.Code != http.StatusOK {
+	if w := hubPost(h, "claude", hubElsewhere, hubDiscoverBody, append([]string{"Authorization", "Bearer " + secrets[0]}, hubModernHeader...)...); w.Code != http.StatusOK {
 		t.Fatalf("another computer: %d %s", w.Code, w.Body)
 	}
 	if got := f.metAgents(); !slices.Contains(got, "claude") {
@@ -198,7 +203,7 @@ func TestHubDiscoverSharesTheInitializeAnswer(t *testing.T) {
 	h := lanGuard(New().Handler())
 
 	init := hubFieldsOf(t, hubPost(h, "claude", here, hubRequestBody(1, "initialize", `"protocolVersion":"2025-06-18"`, "")))
-	disc := hubFieldsOf(t, hubPost(h, "claude", here, hubDiscoverBody))
+	disc := hubFieldsOf(t, hubPost(h, "claude", here, hubDiscoverBody, hubModernHeader...))
 	for _, field := range []string{"capabilities", "instructions"} {
 		var a, b any
 		json.Unmarshal(init[field], &a)
@@ -242,7 +247,7 @@ func TestHubModernResultsCarryResultType(t *testing.T) {
 		{"tools/call", `"name":"fs__read","arguments":{}`},
 		{"server/discover", ""},
 	} {
-		w := hubPost(h, "claude", here, hubRequestBody(3, c.method, c.params, hubModernMeta))
+		w := hubPost(h, "claude", here, hubRequestBody(3, c.method, c.params, hubModernMeta), hubModernHeader...)
 		result, fields := hubResultOf(t, w)
 		if string(fields["resultType"]) != `"complete"` {
 			t.Errorf("%s: resultType = %s, want \"complete\": %s", c.method, fields["resultType"], result)
@@ -250,7 +255,7 @@ func TestHubModernResultsCarryResultType(t *testing.T) {
 	}
 	// a Library server's result is passed through with the field added, not
 	// rewritten: what it said is still there
-	result, _ := hubResultOf(t, hubPost(h, "claude", here, hubRequestBody(4, "tools/call", `"name":"fs__read","arguments":{}`, hubModernMeta)))
+	result, _ := hubResultOf(t, hubPost(h, "claude", here, hubRequestBody(4, "tools/call", `"name":"fs__read","arguments":{}`, hubModernMeta), hubModernHeader...))
 	if !strings.Contains(string(result), "ran fs read") {
 		t.Errorf("the server's result lost: %s", result)
 	}
@@ -277,27 +282,6 @@ func TestHubLegacyResultsAreUnchanged(t *testing.T) {
 		fields := hubFieldsOf(t, hubPost(h, "claude", here, hubRequestBody(3, c.method, c.params, "")))
 		if _, ok := fields["resultType"]; ok {
 			t.Errorf("%s (legacy) has resultType: %v", c.method, fields)
-		}
-	}
-}
-
-// The era is read from the version a request carries in _meta, which a
-// legacy revision never sends: a revision past 2026-07-28 is modern too, and
-// a request without the key is a legacy one whatever else its _meta holds.
-func TestDiscoverEraDetection(t *testing.T) {
-	for _, c := range []struct {
-		params, why string
-		want        bool
-	}{
-		{``, "no params at all", false},
-		{`{"_meta":{}}`, "an empty _meta", false},
-		{`{"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-11-25"}}`, "the newest legacy revision", false},
-		{`{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}`, "the modern revision", true},
-		{`{"_meta":{"io.modelcontextprotocol/protocolVersion":"2027-01-01"}}`, "a revision past it", true},
-		{`{"_meta":"not an object"}`, "a _meta that isn't an object", false},
-	} {
-		if got := modernOf(mcpMessage{Params: json.RawMessage(c.params)}); got != c.want {
-			t.Errorf("%s: modernOf = %v, want %v", c.why, got, c.want)
 		}
 	}
 }

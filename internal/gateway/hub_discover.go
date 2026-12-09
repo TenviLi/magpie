@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"encoding/json"
 	"net/http"
 )
 
@@ -18,12 +17,6 @@ import (
 // and capabilities per request instead of at a handshake: 2026-07-28
 // basic/versioning calls those Modern, and 2025-11-25 and earlier Legacy.
 const mcpVersionModern = "2026-07-28"
-
-// mcpProtocolVersionMeta is the _meta key a modern request carries its
-// protocol version in (io.modelcontextprotocol/protocolVersion, 2026-07-28
-// basic/index#_meta). A legacy request never sends it: it is what tells the
-// two eras' requests apart.
-const mcpProtocolVersionMeta = "io.modelcontextprotocol/protocolVersion"
 
 // mcpServerInfoMeta is the _meta key a server identifies itself in on each
 // of its results (io.modelcontextprotocol/serverInfo, 2026-07-28 Key Changes
@@ -63,47 +56,6 @@ const hubDiscoverCacheScope = "private"
 // is read. A client picks one of these; the hub serves a legacy client in
 // the revision it asked for, and a modern one statelessly as it asked.
 var hubMCPVersions = append([]string{mcpVersionModern}, searchMCPVersions...)
-
-// modernOf is whether m comes from a 2026-07-28 or later client: it carries
-// the version in _meta, which the legacy revisions never send.
-func modernOf(m mcpMessage) bool {
-	var p struct {
-		Meta map[string]json.RawMessage `json:"_meta"`
-	}
-	if json.Unmarshal(m.Params, &p) != nil {
-		return false
-	}
-	var version string
-	if json.Unmarshal(p.Meta[mcpProtocolVersionMeta], &version) != nil {
-		return false
-	}
-	// the versions are ISO dates (YYYY-MM-DD), which sort as strings
-	return version >= mcpVersionModern
-}
-
-// withResultType is result as a 2026-07-28 client reads it: the revision
-// requires resultType on every result, and a client of an earlier one reads
-// a result without it as "complete" (2026-07-28 Key Changes 8). A result
-// that isn't a JSON object is left as it is: no method of the hub's returns
-// one.
-func withResultType(result any) any {
-	switch v := result.(type) {
-	case map[string]any:
-		v["resultType"] = mcpResultType
-		return v
-	case json.RawMessage:
-		// a Library server's own result, which the hub passes on as it was
-		// given: each value is kept as the bytes it came in, and only the
-		// object's keys are written again, so nothing but the field changes
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(v, &fields) != nil || fields == nil {
-			return result
-		}
-		fields["resultType"] = json.RawMessage(`"` + mcpResultType + `"`)
-		return fields
-	}
-	return result
-}
 
 // hubCapabilities is what the hub says it can do: the 2026-07-28 schema's
 // ServerCapabilities. `initialize` and `server/discover` both advertise this
