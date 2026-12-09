@@ -125,3 +125,37 @@ func TestRemoteSkillCarriesItsFrontMatterAsWritten(t *testing.T) {
 		t.Errorf("dated's front matter was carried as %#v", dated.Frontmatter)
 	}
 }
+
+// RemoteSkill's Print is the folder's state as a walk that opens no file sees
+// it, which is what the MCP skills extension keeps its snapshot against: the
+// same files print the same, and a file written again in the folder prints
+// another, so that a listing is built again when the skill changed and kept
+// while it didn't.
+func TestRemoteSkillPrintFollowsTheFolder(t *testing.T) {
+	h := sandbox(t)
+	src := filepath.Join(h, "src")
+	skill(t, filepath.Join(src, "deploy"), "deploy", "Ships the site")
+	write(t, filepath.Join(src, "deploy", "refs", "a.md"), "# A\n")
+	ok(t)(InstallSkills(src, []string{"deploy"}, []string{"claude"}))
+
+	first, _, found := (theHub{}).RemoteSkill("claude", "deploy")
+	if !found || first.Print == "" {
+		t.Fatalf("deploy: %+v, %v", first, found)
+	}
+	// nothing written in the folder: the same state, read twice
+	if again, _, _ := (theHub{}).RemoteSkill("claude", "deploy"); again.Print != first.Print {
+		t.Errorf("the same folder printed %q and then %q", first.Print, again.Print)
+	}
+	if rs, err := (theHub{}).RemoteSkills("claude"); err != nil || len(rs) != 1 || rs[0].Print != first.Print {
+		t.Fatalf("RemoteSkills: %+v, %v", rs, err)
+	}
+
+	// a file written again in the folder: another state, at once
+	write(t, filepath.Join(skillDir("deploy"), "refs", "a.md"), "# A longer A\n")
+	if changed, _, _ := (theHub{}).RemoteSkill("claude", "deploy"); changed.Print == first.Print {
+		t.Errorf("a file written again printed the folder as it was: %q", changed.Print)
+	}
+	if rs, err := (theHub{}).RemoteSkills("claude"); err != nil || len(rs) != 1 || rs[0].Print == first.Print {
+		t.Fatalf("RemoteSkills after the write: %+v, %v", rs, err)
+	}
+}

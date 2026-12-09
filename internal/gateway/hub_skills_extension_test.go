@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -28,32 +29,91 @@ const (
 // count of the listings asked for.
 type skillsExtHub struct {
 	*skillsHub
-	mu    sync.Mutex
-	lists int // RemoteSkills calls
+	mu     sync.Mutex
+	lists  int               // RemoteSkills calls: a fingerprint, no file read
+	reads  int               // RemoteSkill calls: every file of one skill read
+	prints map[string]string // a skill's fingerprint, when a test pins one
 }
 
 func (f *skillsExtHub) RemoteSkills(agent string) ([]RemoteSkill, error) {
 	f.mu.Lock()
 	f.lists++
 	f.mu.Unlock()
-	return f.skillsHub.RemoteSkills(agent)
+	ks, err := f.skillsHub.RemoteSkills(agent)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]RemoteSkill, len(ks))
+	for i, k := range ks {
+		k.Print = f.printOf(k.Name)
+		out[i] = k
+	}
+	return out, nil
 }
 
-// listing is how many times the Library was listed: the extension keeps a
-// listing for a moment, so a host polling skills/list reads the Library once.
+// printOf is a skill folder's fingerprint as the Library walks it: of the files
+// the fake Library holds, so that rewriting one changes it as a real folder's
+// times and size would. A test that pins one (pin) models a folder whose change
+// no walk can see.
+func (f *skillsExtHub) printOf(name string) string {
+	f.mu.Lock()
+	pinned, isPinned := f.prints[name]
+	f.mu.Unlock()
+	if isPinned {
+		return pinned
+	}
+	h := sha256.New()
+	fs := f.skillsHub.files[name]
+	for _, p := range slices.Sorted(maps.Keys(fs.Files)) {
+		fmt.Fprintf(h, "%s\x00%d\x00", p, len(fs.Files[p]))
+		h.Write(fs.Files[p])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// pin fixes a skill's fingerprint, so that a test can change its files as a
+// folder changes in a way no walk of its times and sizes shows.
+func (f *skillsExtHub) pin(name, print string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.prints == nil {
+		f.prints = map[string]string{}
+	}
+	f.prints[name] = print
+}
+
+// listing is how many times the Library was asked for its fingerprint: the
+// extension asks on every skills/list, and reads no file of any skill while the
+// fingerprint is the one its snapshot was built from.
 func (f *skillsExtHub) listing() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.lists
 }
 
+// reading is how many times one skill's files were read: a listing does that
+// only when the fingerprint changed.
+func (f *skillsExtHub) reading() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reads
+}
+
 // RemoteSkill answers false when the Library can't be read, as the Library's
 // own does: the extension has to tell that from a skill that isn't there.
 func (f *skillsExtHub) RemoteSkill(agent, name string) (RemoteSkill, RemoteSkillFiles, bool) {
+	f.mu.Lock()
+	f.reads++
+	f.mu.Unlock()
 	if f.err != nil {
 		return RemoteSkill{}, RemoteSkillFiles{}, false
 	}
-	return f.skillsHub.RemoteSkill(agent, name)
+	k, fs, found := f.skillsHub.RemoteSkill(agent, name)
+	if !found {
+		return RemoteSkill{}, RemoteSkillFiles{}, false
+	}
+	k.Print = f.printOf(name)
+	return k, fs, true
 }
 
 // skillsExtHubNew is the Library: two skills the extension serves, and the
@@ -95,7 +155,28 @@ func skillsExtHubNew() *skillsExtHub {
 		bigFiles[fmt.Sprintf("f/%d.txt", i)] = []byte("x")
 	}
 
-	return &skillsExtHub{skillsHub: &skillsHub{
+	// an agent given more skills than a page of skills/list holds, one of them
+	// with more files than a page of resources/list holds, for the paginated
+	// cases: the pages are hubSkillsExtSkillsPerPage and
+	// hubSkillsExtResourcesPerPage
+	bulk := make([]RemoteSkill, 0, hubSkillsExtSkillsPerPage+8)
+	bulkFiles := make(map[string]RemoteSkillFiles, cap(bulk))
+	for i := 0; i < hubSkillsExtSkillsPerPage+8; i++ {
+		name := fmt.Sprintf("bulk-%02d", i)
+		body := fmt.Sprintf("---\nname: %s\ndescription: One of many\n---\n", name)
+		bulk = append(bulk, RemoteSkill{Name: name, About: "One of many", Frontmatter: map[string]any{
+			"name": name, "description": "One of many",
+		}})
+		files := map[string][]byte{"SKILL.md": []byte(body)}
+		if i == 0 {
+			for j := 0; j < hubSkillsExtResourcesPerPage+44; j++ {
+				files[fmt.Sprintf("ref/%03d.md", j)] = []byte(body)
+			}
+		}
+		bulkFiles[name] = RemoteSkillFiles{Files: files}
+	}
+
+	h := &skillsExtHub{skillsHub: &skillsHub{
 		fakeHub: &fakeHub{on: true},
 		skills: map[string][]RemoteSkill{
 			"":       {deploy, notes, upset, renamed, noFront, noDesc, partial, big, huge},
@@ -124,6 +205,11 @@ func skillsExtHubNew() *skillsExtHub {
 			}},
 		},
 	}}
+	for name, fs := range bulkFiles {
+		h.skillsHub.files[name] = fs
+	}
+	h.skillsHub.skills["bulk"] = bulk
+	return h
 }
 
 // skillsExtReply is a reply of the hub to one of the extension's calls.
@@ -131,6 +217,9 @@ type skillsExtReply struct {
 	Result struct {
 		Capabilities map[string]any
 		ResultType   string
+		TTLMs        *int   `json:"ttlMs"`
+		CacheScope   string `json:"cacheScope"`
+		NextCursor   string `json:"nextCursor"`
 		Skills       []hubSkillsExtEntry
 		Skill        *hubSkillsExtEntry
 		Resources    []struct {
@@ -543,42 +632,236 @@ func TestHubSkillsExtOnlyForACallerGivenSkills(t *testing.T) {
 	}
 }
 
-// The listing is kept for a moment, so a host polling it doesn't read every
-// file of every skill each time; skills/get and resources/read are read now,
-// which is how a host refreshes a skill whose digest no longer matches.
-func TestHubSkillsExtListingIsKeptButAGetIsFresh(t *testing.T) {
+// The listing is kept while the Library's folders are as they are, and built
+// again the moment one of them changes. What ttlMs says is how long a host MAY
+// cache a listing, never that this server may answer with one older than the
+// folders: a host reads a file under the entry it holds, so the digest a
+// listing carries has to be the file's as it is now.
+func TestHubSkillsExtListingFollowsTheLibrary(t *testing.T) {
 	h, f, key := skillsExtSetup(t)
 	before := entryNamed(t, skillsExtList(t, h, "", key...), "deploy")
-	if n := f.listing(); n != 1 {
-		t.Fatalf("the first listing read the Library %d times", n)
+	reads := f.reading()
+	again := entryNamed(t, skillsExtList(t, h, "", key...), "deploy")
+	if !slices.Equal(again.Resources, before.Resources) {
+		t.Errorf("the listing changed while nothing did: %+v", again.Resources)
 	}
-	if again := entryNamed(t, skillsExtList(t, h, "", key...), "deploy"); !slices.Equal(again.Resources, before.Resources) {
-		t.Errorf("the listing changed: %+v", again.Resources)
+	if n := f.reading() - reads; n != 0 {
+		t.Errorf("the second listing read every skill's files again: %d reads", n)
 	}
-	if n := f.listing(); n != 1 {
-		t.Errorf("the second listing read the Library again: %d", n)
+	if f.listing() < 2 {
+		t.Errorf("the second listing didn't ask for the Library's fingerprint: %d asks", f.listing())
 	}
-	// a file changes behind the listing: it still carries the old digest, so
-	// a host's check of a read fails and it calls skills/get, which has the new
+
+	// a file changes behind the listing: the next one carries its digest at
+	// once, where a listing rebuilt on a timer would carry the old one for up
+	// to hubSkillsExtTTLMs
 	f.skillsHub.files["deploy"].Files["known.txt"] = []byte("hello again\n")
-	if kept := entryNamed(t, skillsExtList(t, h, "", key...), "deploy"); !slices.Equal(kept.Resources, before.Resources) {
-		t.Errorf("the kept listing reloaded: %+v", kept.Resources)
-	}
-	if m := skillsExtRead(t, h, "skill://deploy/known.txt", key...); m.Error != nil || m.Result.Contents[0].Text != "hello again\n" {
-		t.Errorf("a read after the file changed: %+v %+v", m.Error, m.Result.Contents)
-	}
-	m := skillsExtCall(t, h, "", "skills/get", `{"uri":"skill://deploy/SKILL.md"}`, key...)
-	if m.Error != nil {
-		t.Fatalf("skills/get: %+v", m.Error)
+	changed := entryNamed(t, skillsExtList(t, h, "", key...), "deploy")
+	if slices.Equal(changed.Resources, before.Resources) {
+		t.Errorf("the listing still carries the digest of the bytes that were: %+v", changed.Resources)
 	}
 	var known hubSkillsExtResource
-	for _, r := range m.Result.Skill.Resources {
+	for _, r := range changed.Resources {
 		if strings.HasSuffix(r.URI, "/known.txt") {
 			known = r
 		}
 	}
-	if want := "sha256:" + sha256Hex([]byte("hello again\n")); known.Digest != want || known.Size != len("hello again\n") {
-		t.Errorf("skills/get's entry for known.txt = %+v, want %s", known, want)
+	want := "sha256:" + sha256Hex([]byte("hello again\n"))
+	if known.Digest != want || known.Size != len("hello again\n") {
+		t.Errorf("known.txt = %+v, want %s", known, want)
+	}
+	// the read under that listing gives its bytes
+	if m := skillsExtRead(t, h, "skill://deploy/known.txt", key...); m.Error != nil || m.Result.Contents[0].Text != "hello again\n" {
+		t.Errorf("a read after the file changed: %+v %+v", m.Error, m.Result.Contents)
+	}
+	// skills/get answers with the same entry, and is how a host refreshes one
+	m := skillsExtCall(t, h, "", "skills/get", `{"uri":"skill://deploy/SKILL.md"}`, key...)
+	if m.Error != nil {
+		t.Fatalf("skills/get: %+v", m.Error)
+	}
+	if !slices.ContainsFunc(m.Result.Skill.Resources, func(r hubSkillsExtResource) bool { return r == known }) {
+		t.Errorf("skills/get's entry = %+v, the listing's for known.txt = %+v", m.Result.Skill.Resources, known)
+	}
+}
+
+// A read is checked against the size and digest the snapshot holds, and bytes
+// that aren't those are an error, never content a host would take as the ones
+// its approval covers. A folder's print is pinned here, so the change below is
+// one no walk of its times and sizes could show.
+func TestHubSkillsExtReadChecksTheSnapshot(t *testing.T) {
+	h, f, key := skillsExtSetup(t)
+	f.pin("deploy", "the folder as it was")
+	if m := skillsExtRead(t, h, "skill://deploy/known.txt", key...); m.Error != nil {
+		t.Fatalf("a read of the file as it is listed: %+v", m.Error)
+	}
+	f.skillsHub.files["deploy"].Files["known.txt"] = []byte("HELLO\n") // the same length
+	m := skillsExtRead(t, h, "skill://deploy/known.txt", key...)
+	if m.Error == nil || m.Error.Code != -32603 {
+		t.Fatalf("a read of bytes that aren't its entry's: %+v, want -32603", m.Error)
+	}
+	if !strings.Contains(m.Error.Message, "changed since it was listed") || !strings.Contains(m.Error.Message, "skills/get") {
+		t.Errorf("the error doesn't say the content changed, nor how a host refreshes it: %+v", m.Error)
+	}
+	if len(m.Result.Contents) != 0 {
+		t.Errorf("a read that failed its check still gave content: %+v", m.Result.Contents)
+	}
+	// the snapshot went with the bytes: the next read is under a fresh one
+	if m := skillsExtRead(t, h, "skill://deploy/known.txt", key...); m.Error != nil || m.Result.Contents[0].Text != "HELLO\n" {
+		t.Errorf("a read after the failed one: %+v %+v", m.Error, m.Result.Contents)
+	}
+}
+
+// A folder no walk can read has an unknown fingerprint, and an unknown one is
+// never the one a snapshot was built from: the listing is built again rather
+// than answered from bytes nothing vouches for. Two listings are what tell the
+// two apart — one that took "" for a value of its own would find the same ""
+// on the second and keep the snapshot, which is the reading this test refuses.
+func TestHubSkillsExtUnknownPrintIsNotAKeptListing(t *testing.T) {
+	h, f, key := skillsExtSetup(t)
+	skillsExtList(t, h, "", key...) // a snapshot built from known fingerprints
+	reads := f.reading()
+	// the same fingerprints again: the next listing reads no file of any skill
+	skillsExtList(t, h, "", key...)
+	if got := f.reading(); got != reads {
+		t.Fatalf("a listing of an unchanged Library read %d skill(s), want none", got-reads)
+	}
+	// a skill's folder can no longer be walked: its fingerprint is unknown
+	f.pin("deploy", "")
+	reads = f.reading()
+	skillsExtList(t, h, "", key...)
+	if f.reading() == reads {
+		t.Fatalf("a listing of a Library whose fingerprint is unknown was answered from the snapshot")
+	}
+	// and still unknown: the second listing must not settle on it either
+	reads = f.reading()
+	skillsExtList(t, h, "", key...)
+	if got := f.reading(); got == reads {
+		t.Errorf("an unknown fingerprint was taken for the snapshot's, so the listing was kept: %d skill(s) read", got-reads)
+	}
+}
+
+// skills/list and skills/get carry the list-caching attributes the extension
+// requires: ttlMs, a hint of at least 0, and cacheScope "private" — what a
+// listing holds is what this caller is given, so no shared cache may answer
+// another caller from one.
+func TestHubSkillsExtCachingAttributes(t *testing.T) {
+	h, _, key := skillsExtSetup(t)
+	for _, c := range []struct {
+		what, method, params string
+	}{
+		{"skills/list", "skills/list", `{}`},
+		{"skills/get", "skills/get", `{"uri":"skill://deploy/SKILL.md"}`},
+	} {
+		m := skillsExtCall(t, h, "", c.method, c.params, key...)
+		if m.Error != nil {
+			t.Fatalf("%s: %+v", c.what, m.Error)
+		}
+		if m.Result.TTLMs == nil {
+			t.Errorf("%s carries no ttlMs", c.what)
+		} else if *m.Result.TTLMs < 0 {
+			t.Errorf("%s: ttlMs = %d, want a non-negative integer", c.what, *m.Result.TTLMs)
+		}
+		if m.Result.CacheScope != "private" {
+			t.Errorf("%s: cacheScope = %q, want private: the listing is the caller's, not everyone's", c.what, m.Result.CacheScope)
+		}
+	}
+}
+
+// skills/list pages by skill: a skill's resources are listed with it and never
+// split across pages, and the pages together are every skill once, in order.
+func TestHubSkillsExtListPagesBySkill(t *testing.T) {
+	h, _, key := skillsExtSetup(t)
+	want := hubSkillsExtSkillsPerPage + 8
+	var names []string
+	pages := 0
+	m := skillsExtCall(t, h, "bulk", "skills/list", `{}`, key...)
+	for {
+		if m.Error != nil {
+			t.Fatalf("page %d: %+v", pages+1, m.Error)
+		}
+		pages++
+		if pages > 4 {
+			t.Fatalf("the listing didn't end: %d pages", pages)
+		}
+		if got := min(hubSkillsExtSkillsPerPage, want-len(names)); len(m.Result.Skills) != got {
+			t.Errorf("page %d carried %d skills, want %d", pages, len(m.Result.Skills), got)
+		}
+		for _, e := range m.Result.Skills {
+			name, _ := e.Frontmatter["name"].(string)
+			if slices.Contains(names, name) {
+				t.Errorf("%s was served twice", name)
+			}
+			names = append(names, name)
+			if len(e.Resources) == 0 {
+				t.Errorf("%s came without the resources of its entry", name)
+			}
+		}
+		if m.Result.NextCursor == "" {
+			break
+		}
+		m = skillsExtCall(t, h, "bulk", "skills/list", fmt.Sprintf(`{"cursor":%q}`, m.Result.NextCursor), key...)
+	}
+	if len(names) != want {
+		t.Errorf("the pages together served %d skills, want %d", len(names), want)
+	}
+	if !slices.IsSorted(names) {
+		t.Errorf("the skills came out of order: %v", names)
+	}
+}
+
+// resources/list pages by URI the same way, and its pages are every file once.
+func TestHubSkillsExtResourcesListPagesByURI(t *testing.T) {
+	h, _, key := skillsExtSetup(t)
+	want := hubSkillsExtSkillsPerPage + 8 + hubSkillsExtResourcesPerPage + 44
+	var uris []string
+	pages := 0
+	m := skillsExtCall(t, h, "bulk", "resources/list", `{}`, key...)
+	for {
+		if m.Error != nil {
+			t.Fatalf("page %d: %+v", pages+1, m.Error)
+		}
+		pages++
+		if pages > 4 {
+			t.Fatalf("the listing didn't end: %d pages", pages)
+		}
+		if got := min(hubSkillsExtResourcesPerPage, want-len(uris)); len(m.Result.Resources) != got {
+			t.Errorf("page %d carried %d resources, want %d", pages, len(m.Result.Resources), got)
+		}
+		for _, r := range m.Result.Resources {
+			if slices.Contains(uris, r.URI) {
+				t.Errorf("%s was listed twice", r.URI)
+			}
+			uris = append(uris, r.URI)
+		}
+		if m.Result.NextCursor == "" {
+			break
+		}
+		m = skillsExtCall(t, h, "bulk", "resources/list", fmt.Sprintf(`{"cursor":%q}`, m.Result.NextCursor), key...)
+	}
+	if len(uris) != want {
+		t.Errorf("the pages together listed %d resources, want %d", len(uris), want)
+	}
+	if !slices.IsSorted(uris) {
+		t.Errorf("the resources came out of order")
+	}
+}
+
+// A cursor this server didn't write is -32602, never a first page: a host that
+// passed one on would start over without knowing it.
+func TestHubSkillsExtBadCursor(t *testing.T) {
+	h, _, key := skillsExtSetup(t)
+	nothing := base64.RawURLEncoding.EncodeToString([]byte("skill://nowhere/SKILL.md"))
+	for _, c := range []struct {
+		what, method, params string
+	}{
+		{"not base64", "skills/list", `{"cursor":"%%%"}`},
+		{"a cursor that names nothing", "skills/list", fmt.Sprintf(`{"cursor":%q}`, nothing)},
+		{"a skills cursor on resources/list", "resources/list", fmt.Sprintf(`{"cursor":%q}`, nothing)},
+		{"params that aren't an object", "skills/list", `[]`},
+	} {
+		if m := skillsExtCall(t, h, "", c.method, c.params, key...); m.Error == nil || m.Error.Code != -32602 {
+			t.Errorf("%s: %+v, want -32602", c.what, m.Error)
+		}
 	}
 }
 

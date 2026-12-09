@@ -1053,11 +1053,11 @@ func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (any, m
 	case "logging/setLevel":
 		return hubSetLevel(r, agent, m.Params)
 	case "skills/list":
-		return hubSkillsExtList(r, agent)
+		return hubSkillsExtList(r, agent, m.Params)
 	case "skills/get":
 		return hubSkillsExtGet(r, agent, m.Params)
 	case "resources/list":
-		return hubSkillsExtResourcesList(r, agent)
+		return hubSkillsExtResourcesList(r, agent, m.Params)
 	case "resources/read":
 		return hubSkillsExtResourcesRead(r, agent, m.Params)
 	case "tools/list":

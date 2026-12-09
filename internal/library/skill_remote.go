@@ -39,11 +39,12 @@ func (theHub) RemoteSkills(agentID string) ([]gateway.RemoteSkill, error) {
 		if !l.remoteSkill(s, agentID) {
 			continue
 		}
-		m, ok := readMeta(realDir(skillDir(s.Name)))
+		dir := realDir(skillDir(s.Name))
+		m, ok := readMeta(dir)
 		if !ok {
 			continue // no SKILL.md: nothing for an agent to read
 		}
-		out = append(out, gateway.RemoteSkill{Name: s.Name, About: m.Description, Manual: m.Manual})
+		out = append(out, gateway.RemoteSkill{Name: s.Name, About: m.Description, Manual: m.Manual, Print: skillPrint(dir)})
 	}
 	slices.SortFunc(out, func(a, b gateway.RemoteSkill) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
@@ -65,10 +66,32 @@ func (theHub) RemoteSkill(agentID, name string) (gateway.RemoteSkill, gateway.Re
 	if !ok {
 		return gateway.RemoteSkill{}, gateway.RemoteSkillFiles{}, false
 	}
+	// the print is taken before the files are read: a print taken after them
+	// could name a state newer than the bytes, and the extension would keep a
+	// snapshot that isn't the folder's (gateway.hubSkillsExtListing)
+	print := skillPrint(dir)
 	c := readSkillsMax([]string{dir}, maxSharedFile, maxSharedAll)[0]
 	// the front matter as written, for the MCP skills extension (SEP-2640):
 	// from the bytes already read, so it is the SKILL.md the files carry
 	front, _ := parseFront(c.Files["SKILL.md"])
-	return gateway.RemoteSkill{Name: s.Name, About: m.Description, Manual: m.Manual, Frontmatter: front},
+	return gateway.RemoteSkill{Name: s.Name, About: m.Description, Manual: m.Manual, Frontmatter: front, Print: print},
 		gateway.RemoteSkillFiles{Files: c.Files, Exec: c.Exec, Left: c.Left}, true
+}
+
+// skillPrint is a folder's state as a walk that opens no file sees it: each
+// file's place, size and time summed (treememo.go's stamp). The MCP skills
+// extension (SEP-2640) compares it with the one its snapshot was built from,
+// so that a listing is built again when the folder changed and kept when it
+// didn't — a stat of every file of a skill, where a listing that took no such
+// print would read every byte of it on each poll.
+//
+// leaveBuilt is the level readSkillsMax reads at, so the print covers the files
+// the extension serves and not what installing a skill's dependencies writes.
+// A folder that can't be walked is "" — unknown, never "unchanged".
+func skillPrint(dir string) string {
+	_, stamp, _, ok := hashWalk(dir, leaveBuilt, false)
+	if !ok {
+		return ""
+	}
+	return stamp
 }

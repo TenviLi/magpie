@@ -42,6 +42,12 @@ type RemoteSkill struct {
 	// unchanged (library.parseFront), and a skill the extension leaves out
 	// for that.
 	Frontmatter map[string]any
+	// Print is what a walk of its folder that opens no file sees: each file's
+	// place, size and time summed (library.skillPrint). The skills extension
+	// compares it with the one its snapshot was built from, so that a listing
+	// is built again when the folder changed and kept when it didn't. "" is a
+	// folder the Library couldn't walk — unknown, never "unchanged".
+	Print string
 }
 
 // RemoteSkillFiles are a skill's files, by their path in its folder with
