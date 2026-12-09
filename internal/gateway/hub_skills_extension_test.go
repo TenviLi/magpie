@@ -149,6 +149,11 @@ func skillsExtHubNew() *skillsExtHub {
 	}}
 	big := RemoteSkill{Name: "big", About: "Too many files", Frontmatter: map[string]any{"name": "big", "description": "Too many files"}}
 	huge := RemoteSkill{Name: "huge", About: "Too many bytes", Frontmatter: map[string]any{"name": "huge", "description": "Too many bytes"}}
+	// a name with consecutive hyphens: the Agent Skills specification's fifth
+	// name rule forbids them, so no entry may carry it
+	dashed := RemoteSkill{Name: "my--skill", About: "A name with consecutive hyphens", Frontmatter: map[string]any{
+		"name": "my--skill", "description": "A name with consecutive hyphens",
+	}}
 
 	bigFiles := map[string][]byte{"SKILL.md": []byte("---\nname: big\ndescription: Too many files\n---\n")}
 	for i := 0; i <= hubSkillsExtMaxFiles; i++ {
@@ -179,7 +184,7 @@ func skillsExtHubNew() *skillsExtHub {
 	h := &skillsExtHub{skillsHub: &skillsHub{
 		fakeHub: &fakeHub{on: true},
 		skills: map[string][]RemoteSkill{
-			"":       {deploy, notes, upset, renamed, noFront, noDesc, partial, big, huge},
+			"":       {deploy, notes, upset, renamed, noFront, noDesc, partial, big, huge, dashed},
 			"claude": {deploy},
 		},
 		files: map[string]RemoteSkillFiles{
@@ -198,7 +203,8 @@ func skillsExtHubNew() *skillsExtHub {
 			"nodesc":        {Files: map[string][]byte{"SKILL.md": []byte("---\nname: nodesc\ndescription: \"\"\n---\n")}},
 			"partial": {Files: map[string][]byte{"SKILL.md": []byte("---\nname: partial\ndescription: x\n---\n")},
 				Left: []string{"model.bin"}},
-			"big": {Files: bigFiles},
+			"my--skill": {Files: map[string][]byte{"SKILL.md": []byte("---\nname: my--skill\ndescription: x\n---\n")}},
+			"big":       {Files: bigFiles},
 			"huge": {Files: map[string][]byte{
 				"SKILL.md": []byte("---\nname: huge\ndescription: x\n---\n"),
 				"blob.bin": make([]byte, hubSkillsExtMaxBytes+1),
@@ -684,30 +690,40 @@ func TestHubSkillsExtListingFollowsTheLibrary(t *testing.T) {
 	}
 }
 
-// A read is checked against the size and digest the snapshot holds, and bytes
-// that aren't those are an error, never content a host would take as the ones
-// its approval covers. A folder's print is pinned here, so the change below is
-// one no walk of its times and sizes could show.
-func TestHubSkillsExtReadChecksTheSnapshot(t *testing.T) {
+// A server answers resources/read with a resource's current bytes. Verifying
+// them against the digest an entry carries is the host's MUST (SEP-2640,
+// Integrity and verification), and a mismatch is where recovery starts: the host
+// calls skills/get for the entry as it is now. A read that refused would say the
+// resource isn't there when it is, and would leave the host no bytes to check —
+// so no way to reach that recovery. The folder's print is pinned here, so the
+// change below is one no walk of its times and sizes could show.
+func TestHubSkillsExtReadGivesTheBytesItHas(t *testing.T) {
 	h, f, key := skillsExtSetup(t)
 	f.pin("deploy", "the folder as it was")
-	if m := skillsExtRead(t, h, "skill://deploy/known.txt", key...); m.Error != nil {
-		t.Fatalf("a read of the file as it is listed: %+v", m.Error)
+	if m := skillsExtRead(t, h, "skill://deploy/known.txt", key...); m.Error != nil || m.Result.Contents[0].Text != "hello\n" {
+		t.Fatalf("a read of the file as it is listed: %+v %+v", m.Error, m.Result.Contents)
 	}
 	f.skillsHub.files["deploy"].Files["known.txt"] = []byte("HELLO\n") // the same length
 	m := skillsExtRead(t, h, "skill://deploy/known.txt", key...)
-	if m.Error == nil || m.Error.Code != -32603 {
-		t.Fatalf("a read of bytes that aren't its entry's: %+v, want -32603", m.Error)
+	if m.Error != nil {
+		t.Fatalf("a read after the file changed: %+v, want the bytes it has now", m.Error)
 	}
-	if !strings.Contains(m.Error.Message, "changed since it was listed") || !strings.Contains(m.Error.Message, "skills/get") {
-		t.Errorf("the error doesn't say the content changed, nor how a host refreshes it: %+v", m.Error)
+	if len(m.Result.Contents) != 1 || m.Result.Contents[0].Text != "HELLO\n" {
+		t.Fatalf("a read after the file changed = %+v, want the bytes it has now", m.Result.Contents)
 	}
-	if len(m.Result.Contents) != 0 {
-		t.Errorf("a read that failed its check still gave content: %+v", m.Result.Contents)
+	// the entry the host would now verify against is the one skills/get gives
+	g := skillsExtCall(t, h, "", "skills/get", `{"uri":"skill://deploy/SKILL.md"}`, key...)
+	if g.Error != nil {
+		t.Fatalf("skills/get: %+v", g.Error)
 	}
-	// the snapshot went with the bytes: the next read is under a fresh one
-	if m := skillsExtRead(t, h, "skill://deploy/known.txt", key...); m.Error != nil || m.Result.Contents[0].Text != "HELLO\n" {
-		t.Errorf("a read after the failed one: %+v %+v", m.Error, m.Result.Contents)
+	var known hubSkillsExtResource
+	for _, r := range g.Result.Skill.Resources {
+		if strings.HasSuffix(r.URI, "/known.txt") {
+			known = r
+		}
+	}
+	if want := "sha256:" + sha256Hex([]byte("HELLO\n")); known.Digest != want {
+		t.Errorf("skills/get's known.txt = %+v, want %s", known, want)
 	}
 }
 
@@ -891,5 +907,58 @@ func TestHubSkillsExtAFileLeftOutKeepsTheSkillOut(t *testing.T) {
 	// the skill's SKILL.md is still given, and the file it has without one
 	if m := readHubSkills(t, hubPostAt(h, HubMCPAll, thereExt, toolsCall(hubSkillTool, `{"name":"partial"}`), key...)); m.Result.IsError || !strings.Contains(m.text(), "Not given: model.bin") {
 		t.Errorf("get_skill on the skill: %+v", m)
+	}
+}
+
+// skills/get refreshes one skill's entry "without re-enumerating the catalog"
+// (SEP-2640): it reads that skill and no other, where building the listing reads
+// every file of every skill.
+func TestHubSkillsExtGetReadsOnlyItsOwnSkill(t *testing.T) {
+	h, f, key := skillsExtSetup(t)
+	if m := skillsExtList(t, h, "", key...); m.Error != nil {
+		t.Fatalf("skills/list: %+v", m.Error)
+	}
+	// two skills change, so a listing built from the fingerprint would read both
+	f.skillsHub.files["deploy"].Files["known.txt"] = []byte("hello again\n")
+	f.skillsHub.files["release-notes"].Files["SKILL.md"] = []byte(notesSkillMD + "More.\n")
+	reads := f.reading()
+	m := skillsExtCall(t, h, "", "skills/get", `{"uri":"skill://deploy/SKILL.md"}`, key...)
+	if m.Error != nil {
+		t.Fatalf("skills/get: %+v", m.Error)
+	}
+	if n := f.reading() - reads; n != 1 {
+		t.Errorf("skills/get read %d skills' files, want 1: it refreshes one skill and never enumerates the catalog", n)
+	}
+	// and the entry it answered is the Library's as it is now
+	var known hubSkillsExtResource
+	for _, r := range m.Result.Skill.Resources {
+		if strings.HasSuffix(r.URI, "/known.txt") {
+			known = r
+		}
+	}
+	if want := "sha256:" + sha256Hex([]byte("hello again\n")); known.Digest != want {
+		t.Errorf("known.txt = %+v, want %s", known, want)
+	}
+}
+
+// A name with consecutive hyphens is one the Agent Skills specification doesn't
+// allow, so no entry may carry it: the skill is left out of the listing and of
+// the reads, while get_skill still gives it.
+func TestHubSkillsExtNameWithConsecutiveHyphensIsNotServed(t *testing.T) {
+	h, _, key := skillsExtSetup(t)
+	for _, e := range skillsExtList(t, h, "", key...).Result.Skills {
+		if e.URI == "skill://my--skill/SKILL.md" {
+			t.Fatalf("a skill whose name has consecutive hyphens was listed: %+v", e)
+		}
+	}
+	if m := skillsExtCall(t, h, "", "skills/get", `{"uri":"skill://my--skill/SKILL.md"}`, key...); m.Error == nil || m.Error.Code != -32602 {
+		t.Errorf("skills/get on it: %+v, want -32602", m.Error)
+	}
+	if m := skillsExtRead(t, h, "skill://my--skill/SKILL.md", key...); m.Error == nil || m.Error.Code != -32002 {
+		t.Errorf("resources/read on it: %+v, want -32002", m.Error)
+	}
+	// get_skill still gives it: the extension is the narrower surface
+	if m := readHubSkills(t, hubPostAt(h, HubMCPAll, thereExt, toolsCall(hubSkillTool, `{"name":"my--skill"}`), key...)); m.Result.IsError {
+		t.Errorf("get_skill no longer gives it: %+v", m)
 	}
 }

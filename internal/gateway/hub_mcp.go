@@ -987,67 +987,37 @@ func hubMeet(r *http.Request, agent string) {
 	MCPHub.Met(HubAgentOf(agent))
 }
 
-func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (any, map[string]any) {
+// hubMCPCall is one request's result, or the JSON-RPC error it is answered
+// with: the hub's methods, and server/discover for a client that never sent
+// `initialize`.
+func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (result any, rpcErr map[string]any) {
+	// the one point every method's result leaves by, so a method added later
+	// is not left without it: a 2026-07-28 client reads resultType on every
+	// result, and a client of the versions before it is given the result it
+	// always was (modernOf)
+	defer func() {
+		if rpcErr == nil && modernOf(m) {
+			result = withResultType(result)
+		}
+	}()
 	switch m.Method {
-	case "initialize", "tools/list":
+	case "initialize", "server/discover", "tools/list":
 		hubMeet(r, agent)
 	}
 	switch m.Method {
 	case "initialize":
 		// what of a server's questions it answers (hub_ask.go)
 		hubMet(r, agent, m.Params)
-		say := "The tools of the MCP servers in magpie's Library that are switched on for this agent, each named <server>__<tool>. Add servers, or switch them on for an agent, in magpie's Library → MCP."
-		if agent == "" {
-			say = "The tools of every MCP server in magpie's Library, each named <server>__<tool>. Add servers in magpie's Library → MCP."
-		}
-		title, here := "Magpie MCP hub", ""
-		if w := hubWhere(r); w != "" {
-			here = "This router: " + w + ". Each of its tools' descriptions starts with [" + w + "]; when another MCP server gives the same tools, choose between them by this."
-			title += " · " + w
-		}
-		var ss []HubServer
-		if MCPHub != nil {
-			ss = hubServersFor(r.Context(), agent)
-		}
-		if hubOnDemand(agent, hubToolCount(ss), hubAsksOnDemand(r)) {
-			say += hubOnDemandSay
-		}
-		if hubCodeOn(hubToolCount(ss)) {
-			say += hubCodeSay
-		}
-		// what this caller isn't given, and why, so a key that sees fewer
-		// tools than the computer does isn't left to guess
-		if held := hubHeldOf(r.Context(), agent).say(); held != "" {
-			say += "\n" + held
-		}
-		say = hubAbout(ss, here, say)
-		// the Library's skills, for an agent on another computer
-		// (hub_skills.go): a line of their own, past hubSayMax
-		if give, why := hubSkillsFor(r); give {
-			if line := hubSkillsLineFor(hubSkillsOfAgent(agent)); line != "" {
-				say += "\n" + line
-			}
-		} else if why != "" {
-			say += "\n" + why
-		}
-		if MCPHub == nil || !MCPHub.On() {
-			say = errHubOff
-		}
+		// the capabilities and instructions server/discover gives a modern
+		// client too (hub_discover.go): one answer for both eras
 		return map[string]any{
 			"protocolVersion": mcpVersion(m),
-			// logging: the servers' log lines are relayed during a call
-			// (hub_notes.go), at the level the client sets
-			"capabilities": map[string]any{
-				"tools":   map[string]any{"listChanged": true},
-				"logging": map[string]any{},
-				// the skills extension, and the resources capability it
-				// requires (hub_skills_extension.go: no directoryRead, and why)
-				"resources":  map[string]any{"listChanged": false},
-				"extensions": map[string]any{hubSkillsExtension: map[string]any{}},
-			},
-			"serverInfo":   map[string]any{"name": "magpie", "title": title, "version": Version},
-			"instructions": say,
+			"capabilities":    hubCapabilities(),
+			"serverInfo":      hubServerInfo(r),
+			"instructions":    hubInstructions(r, agent),
 		}, nil
+	case "server/discover":
+		return hubDiscover(r, agent), nil
 	case "ping":
 		return map[string]any{}, nil
 	case "logging/setLevel":

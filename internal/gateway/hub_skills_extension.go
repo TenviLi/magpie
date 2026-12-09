@@ -23,7 +23,8 @@ import (
 // agent on another computer (hub_skills.go). A host that knows the extension
 // reads the skills the router gives it with skills/list, one at a time with
 // skills/get, and their files with resources/read at skill://<name>/<path>,
-// verifying each file against the digest its entry carries.
+// verifying each file against the digest its entry carries (a host's MUST: the
+// server answers with the bytes the file has now).
 //
 // It serves a subset of what get_skill does, because an entry has to be
 // exactly what the SKILL.md and its folder are, and a host refuses any that
@@ -100,15 +101,12 @@ type hubSkillsExtResource struct {
 
 // hubSkillsExtFile is where a file the extension serves is: the skill it is
 // in, its path there, and its type. The bytes are read again on each
-// resources/read, so that a read is of the file as it is now: the digest in
-// the listing is what a host checks them against.
+// resources/read, so that a read is of the file as it is now: the digest in the
+// listing is what a host checks them against (SEP-2640, Integrity and
+// verification), never something this server refuses bytes over.
 type hubSkillsExtFile struct {
 	skill, path, mime string
 	size              int
-	// digest is the file's as the snapshot listed it: a read checks the bytes
-	// it got against this and against size, and answers an error when they
-	// differ rather than bytes a host would take as the ones it approved
-	digest string
 }
 
 // hubSkillsExtServed is a skill as the extension serves it: the entry it is
@@ -149,16 +147,6 @@ var hubSkillsExtListed = hubSkillsExtMemo{}
 func hubSkillsExtForget() {
 	hubSkillsExtListed.mu.Lock()
 	hubSkillsExtListed.byAgent = nil
-	hubSkillsExtListed.mu.Unlock()
-}
-
-// hubSkillsExtForgetAgent drops one agent's snapshot, so that the next call
-// builds it again from the Library. A read whose bytes no longer match the
-// snapshot drops it: standing, it would fail every read of that file, since
-// only a build can take in bytes no fingerprint showed.
-func hubSkillsExtForgetAgent(agent string) {
-	hubSkillsExtListed.mu.Lock()
-	delete(hubSkillsExtListed.byAgent, agent)
 	hubSkillsExtListed.mu.Unlock()
 }
 
@@ -281,7 +269,7 @@ func hubSkillsExtSkill(agent, name string) (hubSkillsExtServed, string, error) {
 		return hubSkillsExtServed{}, fmt.Sprintf("its SKILL.md names it %q, not %q, and a skill's URI ends in its name", declared, name), nil
 	}
 	if !hubSkillsExtNameOK(declared) {
-		return hubSkillsExtServed{}, "its name isn't one a skill may have: 64 at most of lowercase letters, digits and hyphens, no hyphen at either end", nil
+		return hubSkillsExtServed{}, "its name isn't one a skill may have: 64 at most of lowercase letters, digits and hyphens, no hyphen at either end and none in a row", nil
 	}
 	if desc, _ := front["description"].(string); strings.TrimSpace(desc) == "" {
 		return hubSkillsExtServed{}, "its SKILL.md says no description, and a skill has one", nil
@@ -317,16 +305,20 @@ func hubSkillsExtSkill(agent, name string) (hubSkillsExtServed, string, error) {
 		uri := hubSkillFileURI(name, p)
 		digest := hubSkillDigest(b)
 		out.entry.Resources = append(out.entry.Resources, hubSkillsExtResource{URI: uri, Digest: digest, Size: len(b)})
-		out.files[uri] = hubSkillsExtFile{skill: name, path: p, mime: hubSkillMIME(p), size: len(b), digest: digest}
+		out.files[uri] = hubSkillsExtFile{skill: name, path: p, mime: hubSkillMIME(p), size: len(b)}
 	}
 	return out, "", nil
 }
 
 // hubSkillsExtNameOK is whether n is a name the Agent Skills specification
 // allows, and so one a skill's resource URI may end in: 1 to 64 of lowercase
-// letters, digits and hyphens, not with a hyphen at either end.
+// letters, digits and hyphens, not with a hyphen at either end and none in a row.
+// The last is the specification's fifth rule ("Must not contain consecutive
+// hyphens (--)"), and a skill whose name breaks it is not served: an entry
+// carries the name, so serving it would put in an entry a name the extension's
+// own Skill Format forbids.
 func hubSkillsExtNameOK(n string) bool {
-	if n == "" || len(n) > 64 || n[0] == '-' || n[len(n)-1] == '-' {
+	if n == "" || len(n) > 64 || n[0] == '-' || n[len(n)-1] == '-' || strings.Contains(n, "--") {
 		return false
 	}
 	for i := 0; i < len(n); i++ {
@@ -542,12 +534,12 @@ func hubSkillsExtGet(r *http.Request, agent string, params json.RawMessage) (any
 	if !ok || file != "SKILL.md" {
 		return nil, map[string]any{"code": -32602, "message": "skills/get: " + p.URI + " is not the SKILL.md of a skill; one is skill://<name>/SKILL.md"}
 	}
-	// the snapshot is brought up to date first: a host is here because a read
-	// no longer matched the entry it held, and the read after this one has to
-	// be under the entry this answers with
-	if _, _, _, err := hubSkillsExtListing(agent); err != nil {
-		return nil, map[string]any{"code": -32603, "message": "skills/get: magpie couldn't read its Library: " + err.Error()}
-	}
+	// the skill and no other is read: skills/get refreshes one entry "without
+	// re-enumerating the catalog" (SEP-2640, Retrieval via skills/get), and the
+	// listing call that stood here built the whole of it whenever any skill
+	// changed — every file of every skill read to answer for one. Nothing needs
+	// writing back either: a read is of the Library as it is now, not of the
+	// snapshot (hubSkillsExtResourcesRead)
 	s, why, err := hubSkillsExtSkill(agent, name)
 	if err != nil {
 		return nil, map[string]any{"code": -32603, "message": "skills/get: magpie couldn't read its Library: " + err.Error()}
@@ -593,18 +585,33 @@ func hubSkillsExtResourcesList(r *http.Request, agent string, params json.RawMes
 		f := files[uri]
 		out = append(out, map[string]any{"uri": uri, "name": path.Base(f.path), "mimeType": f.mime, "size": f.size})
 	}
-	res := map[string]any{"resources": out}
+	res := map[string]any{
+		"resources": out,
+		// required on a 2026-07-28 result (SEP-2549 caching attributes; the
+		// base protocol's ListResourcesResult carries both from that
+		// revision on): what this caller is given, so no shared cache may
+		// answer another caller from it
+		"ttlMs":      hubSkillsExtTTLMs,
+		"cacheScope": hubSkillsExtCacheScope,
+	}
 	if next != "" {
 		res["nextCursor"] = next
 	}
 	return res, nil
 }
 
-// hubSkillsExtResourcesRead answers resources/read for one file of a skill.
-// The bytes are read again, and checked against the size and digest the
-// snapshot holds: bytes that don't match are an error, never content a host
-// would take as the ones its approval covers (SEP-2640, Integrity and
-// verification). skills/get is what a host refreshes the entry with.
+// hubSkillsExtResourcesRead answers resources/read for one file of a skill with
+// the bytes it has now.
+//
+// It doesn't verify them against the digest its entry carries: that check is the
+// host's MUST — "When a host retrieves a file listed in a skill's resources, it
+// MUST verify the content against that entry's digest" (SEP-2640, Integrity and
+// verification) — and a mismatch is where recovery starts, a host calling
+// skills/get for the entry as it is now. A read that refused would be saying the
+// resource isn't there when it is, and would leave the host no bytes to check
+// and so no path to that recovery. Nothing here touches the snapshot either: a
+// read is of the Library as it is now, never of a listing, which is also why a
+// file whose bytes moved is not a reason to build the whole listing again.
 func hubSkillsExtResourcesRead(r *http.Request, agent string, params json.RawMessage) (any, map[string]any) {
 	if e := hubSkillsExtGive(r, "resources/read"); e != nil {
 		return nil, e
@@ -619,36 +626,19 @@ func hubSkillsExtResourcesRead(r *http.Request, agent string, params json.RawMes
 	if !ok {
 		return nil, hubSkillsExtNoResource(p.URI, "")
 	}
-	_, files, why, err := hubSkillsExtListing(agent)
+	s, why, err := hubSkillsExtSkill(agent, name)
 	if err != nil {
 		return nil, map[string]any{"code": -32603, "message": "resources/read: magpie couldn't read its Library: " + err.Error()}
 	}
-	f, served := files[canonical]
-	if !served {
-		return nil, hubSkillsExtNoResource(p.URI, why[name])
+	f, served := s.files[canonical]
+	if why != "" || !served {
+		return nil, hubSkillsExtNoResource(p.URI, why)
 	}
-	s, not, err := hubSkillsExtSkill(agent, name)
-	if err != nil {
-		return nil, map[string]any{"code": -32603, "message": "resources/read: magpie couldn't read its Library: " + err.Error()}
-	}
-	b, still := s.bytes[f.path]
-	if not != "" || !still {
-		// the skill, or the file, went away under the snapshot: unknown for
-		// this read, so the snapshot goes and the next call lists it again
-		hubSkillsExtForgetAgent(agent)
-		if not == "" {
-			not = "the Library no longer gives it"
-		}
-		return nil, hubSkillsExtNoResource(p.URI, not)
-	}
-	if len(b) != f.size || hubSkillDigest(b) != f.digest {
-		// the folder changed without a print that says so — a file written
-		// again with the same size within what a file system's times tell
-		// apart. The snapshot can't be read under any more, so it goes; the
-		// next call builds it from the Library, and skills/get is what the
-		// host refreshes the entry with meanwhile.
-		hubSkillsExtForgetAgent(agent)
-		return nil, map[string]any{"code": -32603, "message": "resources/read: " + canonical + " changed since it was listed: its bytes no longer match the digest its entry carries; skills/get " + hubSkillFileURI(name, "SKILL.md") + " gives the entry as it is now, and its files are read under that"}
+	b, given := s.bytes[f.path]
+	if !given {
+		// the Library gives the skill without the file now: nothing is served at
+		// its URI, which is what -32002 says
+		return nil, hubSkillsExtNoResource(p.URI, "the Library gives its skill without it")
 	}
 	c := map[string]any{"uri": canonical, "mimeType": f.mime}
 	if hubSkillText(f.mime) && utf8.Valid(b) && !bytes.ContainsRune(b, 0) {
@@ -656,7 +646,15 @@ func hubSkillsExtResourcesRead(r *http.Request, agent string, params json.RawMes
 	} else {
 		c["blob"] = base64.StdEncoding.EncodeToString(b)
 	}
-	return map[string]any{"contents": []any{c}}, nil
+	// a 2026-07-28 result carries ttlMs and cacheScope (SEP-2549). ttlMs is 0
+	// because these are the bytes as they are now: a host that kept them past
+	// this moment would be holding content its entry's digest can no longer
+	// vouch for, which is the one thing this result must not invite
+	return map[string]any{
+		"contents":   []any{c},
+		"ttlMs":      0,
+		"cacheScope": hubSkillsExtCacheScope,
+	}, nil
 }
 
 // hubSkillsExtNoResource is the error for a URI the extension serves nothing
