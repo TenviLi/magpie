@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -284,4 +285,38 @@ func mcpHeaderName(m mcpMessage) (string, bool) {
 		return p.URI, true
 	}
 	return p.Name, true
+}
+
+type hubClientCapsKey struct{}
+
+// withHubClientCapabilities is ctx carrying what a 2026-07-28 request declared
+// it answers: its own _meta, per request, where a legacy client declared once
+// at initialize.
+func withHubClientCapabilities(ctx context.Context, caps map[string]bool) context.Context {
+	return context.WithValue(ctx, hubClientCapsKey{}, caps)
+}
+
+// hubClientCapabilitiesOf is what ctx's request declared, and whether it
+// carried one at all: a modern request always does (its _meta), a legacy one
+// never does, which is how the era reaches hub_ask.go without reading a header
+// there.
+func hubClientCapabilitiesOf(ctx context.Context) (map[string]bool, bool) {
+	caps, ok := ctx.Value(hubClientCapsKey{}).(map[string]bool)
+	return caps, ok
+}
+
+// mcpClientCapabilities is what a request declares it answers, from its _meta
+// (io.modelcontextprotocol/clientCapabilities): the keys of that object. An
+// empty object, which is a valid declaration of nothing, gives an empty set; a
+// request with no such _meta gives nil.
+func mcpClientCapabilities(m mcpMessage) map[string]bool {
+	var caps map[string]json.RawMessage
+	if json.Unmarshal(mcpRequestMeta(m)[mcpClientCapabilitiesMeta], &caps) != nil {
+		return nil
+	}
+	declared := make(map[string]bool, len(caps))
+	for k := range caps {
+		declared[k] = true
+	}
+	return declared
 }

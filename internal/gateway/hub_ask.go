@@ -102,8 +102,13 @@ func hubMet(r *http.Request, agent string, params json.RawMessage) {
 	hubAsks.m[k] = caps
 }
 
-// hubDeclared is whether the session r is of declared it answers method.
+// hubDeclared is whether the client of the call r declared it answers method.
+// A 2026-07-28 request says so in its own _meta, per request; a legacy client
+// said so once, at initialize, and that is kept per session (hubMet).
 func hubDeclared(r *http.Request, agent, method string) bool {
+	if caps, modern := hubClientCapabilitiesOf(r.Context()); modern {
+		return caps[hubCapabilityOf(method)]
+	}
 	k := hubLevelKey(r, agent)
 	if k == "" {
 		return false
@@ -113,13 +118,30 @@ func hubDeclared(r *http.Request, agent, method string) bool {
 	return hubAsks.m[k][method]
 }
 
+// hubCapabilityOf is the capability a method of HubAsked needs: elicitation for
+// elicitation/create, which is what its _meta clientCapabilities key is called.
+func hubCapabilityOf(method string) string {
+	capability, _, _ := strings.Cut(method, "/")
+	return capability
+}
+
 // hubAsker is the HubAsk of the call r is, run by server, whose wait is
 // held while the agent is asked; nil when the agent can't be asked.
-// hubAnswers is whether the call's client takes an event stream back and
-// said at initialize that it answers some question a server may ask.
+// hubAnswers is whether the call's client takes an event stream back and can be
+// asked a question a server may ask. A 2026-07-28 client declares what it
+// answers in each request's _meta, so it is asked — and a question that _meta
+// didn't declare is what -32021 is for (hubMCPCall), rather than the server
+// being told the question isn't offered. A legacy client said so at initialize,
+// and is asked when it did.
 func hubAnswers(r *http.Request, agent string) bool {
 	x, _ := r.Context().Value(mcpExchangeKey{}).(*mcpExchange)
-	return x != nil && x.canStream && slices.ContainsFunc(HubAsked, func(m string) bool { return hubDeclared(r, agent, m) })
+	if x == nil || !x.canStream {
+		return false
+	}
+	if _, modern := hubClientCapabilitiesOf(r.Context()); modern {
+		return true
+	}
+	return slices.ContainsFunc(HubAsked, func(m string) bool { return hubDeclared(r, agent, m) })
 }
 
 func hubAsker(r *http.Request, agent, server string, w *hubWaitTimer) HubAsk {
@@ -129,6 +151,14 @@ func hubAsker(r *http.Request, agent, server string, w *hubWaitTimer) HubAsk {
 	}
 	return func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, json.RawMessage, error) {
 		if w == nil || !hubDeclared(r, agent, method) {
+			// a 2026-07-28 request that doesn't declare the capability is
+			// answered -32021 rather than the server being told the question
+			// isn't offered (hubMCPCall's defer). The error below is what the
+			// server sees either way, so a legacy client's is unchanged.
+			if _, modern := hubClientCapabilitiesOf(r.Context()); modern && w != nil {
+				x.missing = hubCapabilityOf(method)
+				return nil, nil, errors.New("the client didn't declare the " + hubCapabilityOf(method) + " capability " + method + " needs")
+			}
 			return nil, nil, errors.New("the agent didn't say at initialize that it answers it")
 		}
 		p := map[string]json.RawMessage{}

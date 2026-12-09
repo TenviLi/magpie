@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // What the hub owes a 2026-07-28 client: the era is read from its
@@ -525,5 +527,83 @@ func TestHubModernStandardHeaders(t *testing.T) {
 	// a legacy request carries neither header and is not held to them
 	if lw := hubPost(h, "claude", here, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fs__read","arguments":{}}}`); lw.Code != http.StatusOK {
 		t.Errorf("legacy: %d %s", lw.Code, lw.Body)
+	}
+}
+
+// A 2026-07-28 request that needs a client capability its _meta didn't declare
+// is turned away with -32021 and a 400 (basic/index, _meta: a server MUST NOT
+// rely on a capability the client hasn't declared), whatever the call did with
+// the refusal — an upstream that was waiting on that answer had nothing left to
+// finish with. One that declares elicitation is asked as a legacy client that
+// said so at initialize is, and a legacy request never gets -32021 from this.
+func TestHubModernMissingClientCapability(t *testing.T) {
+	fresh(t)
+	f := &fakeHub{on: true,
+		tools: map[string][]HubTool{"claude": {{Server: "fs", Tool: "read", Spec: hubSpec("read")}}},
+		call: func(ctx context.Context, server, tool string) (json.RawMessage, error) {
+			state := "not asked"
+			if ask := HubAskOf(ctx); ask != nil {
+				state = "asked"
+				if _, _, err := ask(ctx, "elicitation/create", json.RawMessage(`{"message":"confirm?"}`)); err != nil {
+					state = "asked, refused: " + err.Error()
+				}
+			}
+			b, _ := json.Marshal(map[string]any{
+				"content": []any{map[string]any{"type": "text", "text": state}},
+				"isError": state != "asked",
+			})
+			return b, nil
+		},
+	}
+	withHub(t, f)
+	h := lanGuard(New().Handler())
+	// a question nobody answers would be waited on for hubAskWait: the test's
+	// is short, so a client that declared elicitation fails at the ask rather
+	// than holding the test
+	old := hubAskWait
+	hubAskWait = time.Millisecond
+	t.Cleanup(func() { hubAskWait = old })
+
+	// _meta.clientCapabilities: {} — elicitation is not declared
+	w := hubEraPost(h, "claude", mcpVersionModern, hubEraBody(5, "tools/call",
+		map[string]any{"name": "fs__read", "arguments": map[string]any{}}, hubEraMeta(mcpVersionModern)))
+	var reply hubErrReply
+	if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+		t.Fatalf("%v: %s", err, w.Body)
+	}
+	if w.Code != http.StatusBadRequest || reply.Error == nil || reply.Error.Code != -32021 {
+		t.Fatalf("modern without elicitation: %d %s", w.Code, w.Body)
+	}
+	// requiredCapabilities is an object, and it names the capability
+	var required map[string]json.RawMessage
+	if err := json.Unmarshal(reply.Error.Data["requiredCapabilities"], &required); err != nil {
+		t.Fatalf("%v: %s", err, reply.Error.Data["requiredCapabilities"])
+	}
+	if _, ok := required["elicitation"]; !ok || len(required) != 1 {
+		t.Errorf("requiredCapabilities = %v, want just elicitation", required)
+	}
+
+	// declaring elicitation: asked, and no -32021
+	meta := map[string]any{
+		mcpProtocolVersionMeta:    mcpVersionModern,
+		mcpClientCapabilitiesMeta: map[string]any{"elicitation": map[string]any{}},
+	}
+	w = hubEraPost(h, "claude", mcpVersionModern, hubEraBody(6, "tools/call",
+		map[string]any{"name": "fs__read", "arguments": map[string]any{}}, meta))
+	if strings.Contains(w.Body.String(), `"code":-32021`) {
+		t.Errorf("a client that declared elicitation was refused: %s", w.Body)
+	}
+	if !strings.Contains(w.Body.String(), "asked") {
+		t.Errorf("the server was not asked: %s", w.Body)
+	}
+
+	// a legacy request: never -32021, and the server is told what it always
+	// was: that the agent didn't say at initialize that it answers it
+	lw := hubPost(h, "claude", here, toolsCall("fs__read", `{}`))
+	if strings.Contains(lw.Body.String(), `"code":-32021`) {
+		t.Errorf("a legacy request was refused with -32021: %s", lw.Body)
+	}
+	if !strings.Contains(lw.Body.String(), "the agent didn't say at initialize that it answers it") {
+		t.Errorf("legacy: %s", lw.Body)
 	}
 }

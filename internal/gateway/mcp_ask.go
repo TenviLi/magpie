@@ -33,6 +33,11 @@ type mcpExchange struct {
 	// Protocol Version Header, hub_modern.go). The call sets it, serveMCP
 	// reads it once it has the reply, both on the request's own goroutine.
 	status int
+	// missing is the capability a modern request's call needed and its _meta
+	// didn't declare, set by the asker (hub_ask.go) so that hubMCPCall's defer
+	// answers -32021 instead of the call's own result. Written and read on the
+	// request's own goroutine, like status.
+	missing string
 }
 
 // send writes m as one event of the stream, beginning it.

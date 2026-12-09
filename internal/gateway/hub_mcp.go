@@ -998,6 +998,23 @@ func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (result
 	// result, and the cache fields on a list's (SEP-2549), while a client of
 	// the versions before it is given the result it always was
 	defer func() {
+		// a modern request that needed a capability its _meta didn't declare is
+		// turned away with -32021 and a 400, whatever the call did with the
+		// refusal: a server MUST NOT rely on a capability the client hasn't
+		// declared (basic/index, _meta). An upstream that was waiting on that
+		// answer had nothing left to finish with, so nothing of it is lost by
+		// turning the call away instead.
+		if modern {
+			if x, _ := r.Context().Value(mcpExchangeKey{}).(*mcpExchange); x != nil && x.missing != "" {
+				hubStatus(r, http.StatusBadRequest)
+				result, rpcErr = nil, map[string]any{
+					"code":    -32021,
+					"message": "The request needs the client capability " + x.missing + ", which its _meta did not declare",
+					"data":    map[string]any{"requiredCapabilities": map[string]any{x.missing: map[string]any{}}},
+				}
+				return
+			}
+		}
 		if rpcErr != nil || !modern {
 			return
 		}
@@ -1008,6 +1025,11 @@ func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (result
 	}()
 	if rpcErr = hubModernAnswer(r, m); rpcErr != nil {
 		return nil, rpcErr
+	}
+	// a 2026-07-28 request declares what it answers in its own _meta, which is
+	// what hub_ask.go reads (hubDeclared): put it where the call below is
+	if modern {
+		r = r.WithContext(withHubClientCapabilities(r.Context(), mcpClientCapabilities(m)))
 	}
 	// a method the modern revision removed: initialize, ping and
 	// logging/setLevel are gone from 2026-07-28 (Key Changes 2 and 5), so a
