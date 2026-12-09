@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -45,7 +47,24 @@ func hubEraPost(h http.Handler, agent, version, body string) *httptest.ResponseR
 	if version == "" {
 		return hubPost(h, agent, here, body)
 	}
-	return hubPost(h, agent, here, body, hubProtocolVersionHeader, version)
+	// a 2026-07-28 request names its method, and the tool or resource it acts
+	// on, in headers that MUST agree with the body (streamable-http, Standard
+	// Request Headers)
+	var m struct {
+		Method string `json:"method"`
+		Params struct {
+			Name string `json:"name"`
+			URI  string `json:"uri"`
+		} `json:"params"`
+	}
+	json.Unmarshal([]byte(body), &m)
+	hdr := []string{hubProtocolVersionHeader, version, hubMethodHeader, m.Method}
+	if m.Params.Name != "" {
+		hdr = append(hdr, hubNameHeader, m.Params.Name)
+	} else if m.Params.URI != "" {
+		hdr = append(hdr, hubNameHeader, m.Params.URI)
+	}
+	return hubPost(h, agent, here, body, hdr...)
 }
 
 // hubErrReply is one of the revision's refusals: the JSON-RPC error a request
@@ -263,10 +282,8 @@ func TestHubEraOfRequest(t *testing.T) {
 // for: "if the server does not implement the requested RPC method, it MUST
 // respond with 404 Not Found and a JSON-RPC error with code -32601"
 // (streamable-http, Protocol Version Header). That is resources/subscribe,
-// prompts/list and subscriptions/listen as much as a method nobody has — the
-// hub advertises none of those capabilities — while the methods a dual-era
-// server must keep answering (initialize, ping, logging/setLevel) stay served.
-// A legacy request keeps the 200 it always had.
+// prompts/list and a method nobody has — the hub advertises none of those
+// capabilities. A legacy request keeps the 200 it always had.
 func TestHubUnknownMethodStatus(t *testing.T) {
 	fresh(t)
 	withHub(t, &fakeHub{on: true, tools: map[string][]HubTool{
@@ -274,7 +291,7 @@ func TestHubUnknownMethodStatus(t *testing.T) {
 	}})
 	h := lanGuard(New().Handler())
 
-	for _, method := range []string{"unknown/method", "resources/subscribe", "resources/unsubscribe", "prompts/list", "subscriptions/listen"} {
+	for _, method := range []string{"unknown/method", "resources/subscribe", "resources/unsubscribe", "prompts/list"} {
 		w := hubEraPost(h, "claude", mcpVersionModern, hubEraBody(5, method, nil, hubEraMeta(mcpVersionModern)))
 		var reply hubErrReply
 		if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
@@ -291,8 +308,20 @@ func TestHubUnknownMethodStatus(t *testing.T) {
 			t.Errorf("%s (legacy): %d %s", method, lw.Code, lw.Body)
 		}
 	}
-	// the dual-era methods a legacy client needs stay served to a modern
-	// request too: dual-era means both eras' methods, not one
+}
+
+// A method the 2026-07-28 revision removed is answered 404 for a modern request
+// and still served to a legacy one: initialize, ping and logging/setLevel were
+// replaced by per-request _meta (Key Changes 2 and 5), so a modern client that
+// sends one is told there is no such method, and a legacy client keeps all
+// three — which is what a dual-era server is for.
+func TestHubModernRemovedMethods(t *testing.T) {
+	fresh(t)
+	withHub(t, &fakeHub{on: true, tools: map[string][]HubTool{
+		"claude": {{Server: "fs", Tool: "read", Spec: hubSpec("read")}},
+	}})
+	h := lanGuard(New().Handler())
+
 	for _, c := range []struct {
 		method string
 		p      map[string]any
@@ -302,8 +331,199 @@ func TestHubUnknownMethodStatus(t *testing.T) {
 		{"logging/setLevel", map[string]any{"level": "info"}},
 	} {
 		w := hubEraPost(h, "claude", mcpVersionModern, hubEraBody(5, c.method, c.p, hubEraMeta(mcpVersionModern)))
-		if w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"error"`) {
-			t.Errorf("%s: status %d %s", c.method, w.Code, w.Body)
+		var reply hubErrReply
+		if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+			t.Fatalf("%s: %v: %s", c.method, err, w.Body)
 		}
+		if w.Code != http.StatusNotFound || reply.Error == nil || reply.Error.Code != -32601 {
+			t.Errorf("%s (modern): status %d %s", c.method, w.Code, w.Body)
+		}
+		// the same method, from a legacy client, is served as it always was
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 5, "method": c.method, "params": c.p})
+		if lw := hubPost(h, "claude", here, string(body)); lw.Code != http.StatusOK || strings.Contains(lw.Body.String(), `"error"`) {
+			t.Errorf("%s (legacy): %d %s", c.method, lw.Code, lw.Body)
+		}
+	}
+}
+
+// hubStreamFrames is an SSE body's JSON messages, in the order they were
+// written.
+func hubStreamFrames(t *testing.T, w *httptest.ResponseRecorder) []map[string]any {
+	t.Helper()
+	var frames []map[string]any
+	for _, line := range strings.Split(w.Body.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &m); err != nil {
+			t.Fatalf("%v: %q", err, line)
+		}
+		frames = append(frames, m)
+	}
+	return frames
+}
+
+// subscriptionIDOf is the subscription id a frame (in params._meta) or a result
+// (in result._meta) carries.
+func subscriptionIDOf(m map[string]any) string {
+	for _, k := range []string{"params", "result"} {
+		inner, _ := m[k].(map[string]any)
+		meta, _ := inner["_meta"].(map[string]any)
+		if id, _ := meta[mcpSubscriptionIdMeta].(string); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+// subscriptions/listen is answered as an event stream whose first message is
+// the acknowledgment, tagged with a subscription id, and whose last is the
+// result that closes a subscription the server ended
+// (SubscriptionsListenResult); nothing is sent between them, since nothing on
+// the hub's lists changes while a stream is open. A legacy client has no such
+// method and is answered method-not-found as before.
+func TestHubSubscriptionsListen(t *testing.T) {
+	fresh(t)
+	withHub(t, &fakeHub{on: true, tools: map[string][]HubTool{
+		"claude": {{Server: "fs", Tool: "read", Spec: hubSpec("read")}},
+	}})
+	h := lanGuard(New().Handler())
+
+	w := hubEraPost(h, "claude", mcpVersionModern, hubEraBody(5, "subscriptions/listen",
+		map[string]any{"notifications": map[string]any{"toolsListChanged": true}}, hubEraMeta(mcpVersionModern)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("Content-Type %q", ct)
+	}
+	frames := hubStreamFrames(t, w)
+	if len(frames) != 2 {
+		t.Fatalf("%d frames, want the acknowledgment and the result: %s", len(frames), w.Body)
+	}
+	ack := frames[0]
+	if ack["method"] != "notifications/subscriptions/acknowledged" {
+		t.Fatalf("first frame is %v, want the acknowledgment", ack)
+	}
+	id := subscriptionIDOf(ack)
+	if id == "" {
+		t.Fatalf("the acknowledgment carries no %s: %v", mcpSubscriptionIdMeta, ack)
+	}
+	// the schema requires the filter the server agreed to honor, which here is
+	// empty: none of the types asked for will be sent
+	if _, ok := ack["params"].(map[string]any)["notifications"]; !ok {
+		t.Errorf("the acknowledgment carries no notifications: %v", ack)
+	}
+	res := frames[1]
+	result, _ := res["result"].(map[string]any)
+	if result["resultType"] != "complete" || subscriptionIDOf(res) != id {
+		t.Errorf("the closing result is %v, want resultType complete and the same subscriptionId %q", res, id)
+	}
+	// nothing was sent but the acknowledgment: a notification the client didn't
+	// ask for, or a list change it never triggered, would be here
+	for _, f := range frames {
+		if m, _ := f["method"].(string); strings.HasPrefix(m, "notifications/") && m != "notifications/subscriptions/acknowledged" {
+			t.Errorf("a notification was sent: %v", f)
+		}
+	}
+
+	// a legacy client has no subscriptions/listen: it is answered as before
+	if lw := hubPost(h, "claude", here, `{"jsonrpc":"2.0","id":5,"method":"subscriptions/listen","params":{"notifications":{"toolsListChanged":true}}}`); lw.Code != http.StatusOK || !strings.Contains(lw.Body.String(), `"code":-32601`) {
+		t.Errorf("legacy: %d %s", lw.Code, lw.Body)
+	}
+}
+
+// The capabilities describe what this caller is served: a 2026-07-28 client is
+// told nothing of logging, which that revision deprecated (SEP-2577) and whose
+// setLevel it is answered 404 for, while a legacy client is told of it and
+// served it — what is declared and what is served agree in both eras.
+func TestHubCapabilitiesByEra(t *testing.T) {
+	fresh(t)
+	withHub(t, &fakeHub{on: true, tools: map[string][]HubTool{
+		"claude": {{Server: "fs", Tool: "read", Spec: hubSpec("read")}},
+	}})
+	h := lanGuard(New().Handler())
+
+	for _, c := range []struct {
+		why     string
+		version string
+	}{
+		{"modern", mcpVersionModern},
+		{"legacy", ""},
+	} {
+		var body string
+		if c.version == "" {
+			body = hubEraBody(5, "server/discover", nil, nil)
+		} else {
+			body = hubEraBody(5, "server/discover", nil, hubEraMeta(c.version))
+		}
+		w := hubPost(h, "claude", here, body)
+		if c.version != "" {
+			w = hubEraPost(h, "claude", c.version, body)
+		}
+		_, fields := hubResultOf(t, w)
+		var caps map[string]json.RawMessage
+		if err := json.Unmarshal(fields["capabilities"], &caps); err != nil {
+			t.Fatalf("%s: %v: %s", c.why, err, fields["capabilities"])
+		}
+		if _, ok := caps["logging"]; ok != (c.version == "") {
+			t.Errorf("%s: logging declared = %v, want %v: %s", c.why, ok, c.version == "", fields["capabilities"])
+		}
+	}
+}
+
+// A 2026-07-28 request names its method, and the tool or resource it acts on,
+// in the standard request headers, which are REQUIRED and MUST agree with the
+// body: a missing or disagreeing one is -32020 and a 400 (streamable-http,
+// Standard Request Headers and Server Validation). A legacy request carries no
+// such header and is not checked.
+func TestHubModernStandardHeaders(t *testing.T) {
+	fresh(t)
+	withHub(t, &fakeHub{on: true, tools: map[string][]HubTool{
+		"claude": {{Server: "fs", Tool: "read", Spec: hubSpec("read")}},
+	}})
+	h := lanGuard(New().Handler())
+	body := hubRequestBody(5, "tools/call", `"name":"fs__read","arguments":{}`, hubModernMeta)
+	meta := []string{hubProtocolVersionHeader, mcpVersionModern}
+
+	for _, c := range []struct {
+		why string
+		hdr []string
+	}{
+		{"no Mcp-Method", meta},
+		{"another method", append(append([]string{}, meta...), hubMethodHeader, "tools/list", hubNameHeader, "fs__read")},
+		{"no Mcp-Name", append(append([]string{}, meta...), hubMethodHeader, "tools/call")},
+		{"another name", append(append([]string{}, meta...), hubMethodHeader, "tools/call", hubNameHeader, "fs__write")},
+	} {
+		w := hubPost(h, "claude", here, body, c.hdr...)
+		var reply hubErrReply
+		if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+			t.Fatalf("%s: %v: %s", c.why, err, w.Body)
+		}
+		if w.Code != http.StatusBadRequest || reply.Error == nil || reply.Error.Code != -32020 {
+			t.Errorf("%s: status %d %s", c.why, w.Code, w.Body)
+		}
+	}
+
+	// a name a client had to encode is carried as the Base64 sentinel, which a
+	// server MUST decode before comparing it to the body (Value Encoding): the
+	// headers agree here, so the answer is the resource's, not -32020
+	uri := "skill://deploy/docs/with space.md"
+	hdr := append(append([]string{}, meta...), hubMethodHeader, "resources/read", hubNameHeader,
+		"=?base64?"+base64.StdEncoding.EncodeToString([]byte(uri))+"?=")
+	w := hubPost(h, "claude", here, hubRequestBody(9, "resources/read", fmt.Sprintf(`"uri":%q`, uri), hubModernMeta), hdr...)
+	var reply hubErrReply
+	if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+		t.Fatalf("%v: %s", err, w.Body)
+	}
+	if reply.Error != nil && reply.Error.Code == -32020 {
+		t.Errorf("an encoded Mcp-Name was not decoded: %s", w.Body)
+	}
+
+	// a legacy request carries neither header and is not held to them
+	if lw := hubPost(h, "claude", here, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fs__read","arguments":{}}}`); lw.Code != http.StatusOK {
+		t.Errorf("legacy: %d %s", lw.Code, lw.Body)
 	}
 }

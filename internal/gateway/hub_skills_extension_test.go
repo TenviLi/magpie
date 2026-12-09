@@ -315,9 +315,10 @@ func sha256Hex(b []byte) string {
 }
 
 // The extension is declared in the hub's capabilities, with the resources
-// capability it requires, and without directoryRead: an entry already lists
-// every file of its skill, and declaring directoryRead would commit magpie to
-// resources/directory/read.
+// capability it requires and directoryRead: true — which is the promise that
+// resources/directory/read is answered for every directory of every skill the
+// hub serves as individual files (SEP-2640, Directory Listing), and what
+// TestHubSkillsExtDirectoryRoot and the rest of that file hold it to.
 func TestHubSkillsExtCapabilities(t *testing.T) {
 	h, _, key := skillsExtSetup(t)
 	w := hubPostAt(h, HubMCPAll, thereExt, skillsInit, key...)
@@ -336,8 +337,11 @@ func TestHubSkillsExtCapabilities(t *testing.T) {
 	if !ok {
 		t.Fatalf("the skills extension isn't declared: %+v", ext)
 	}
-	if len(declared) != 0 {
-		t.Errorf("the extension is declared with %+v, want an empty object and no directoryRead", declared)
+	if declared["directoryRead"] != true {
+		t.Errorf("the extension is declared with %+v, want directoryRead: true", declared)
+	}
+	if len(declared) != 1 {
+		t.Errorf("the extension carries %+v, want only directoryRead", declared)
 	}
 	res, ok := m.Result.Capabilities["resources"].(map[string]any)
 	if !ok {

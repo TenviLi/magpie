@@ -60,18 +60,32 @@ var hubMCPVersions = append([]string{mcpVersionModern}, searchMCPVersions...)
 // hubCapabilities is what the hub says it can do: the 2026-07-28 schema's
 // ServerCapabilities. `initialize` and `server/discover` both advertise this
 // one answer, so a modern client, which has no `initialize`, is told what a
-// legacy one is, and a capability added for one is there for the other.
-func hubCapabilities() map[string]any {
-	return map[string]any{
+// legacy one is, and a capability added for one is there for the other. What
+// differs by era is logging, and only that (see inside).
+func hubCapabilities(modern bool) map[string]any {
+	caps := map[string]any{
 		"tools": map[string]any{"listChanged": true},
-		// logging: the servers' log lines are relayed during a call
-		// (hub_notes.go), at the level the client sets
-		"logging": map[string]any{},
 		// the skills extension, and the resources capability it requires
 		// (hub_skills_extension.go: no directoryRead, and why)
-		"resources":  map[string]any{"listChanged": false},
-		"extensions": map[string]any{hubSkillsExtension: map[string]any{}},
+		"resources": map[string]any{"listChanged": false},
+		// the skills extension, and the one setting it has: directoryRead says
+		// resources/directory/read is answered for every directory of a skill
+		// this hub serves as individual files (SEP-2640, Directory Listing).
+		// Declaring it is a commitment — every level a served skill's files are
+		// under, not only the ones resources/list happens to list — which is
+		// what hubSkillsExtDirectoryRead keeps.
+		"extensions": map[string]any{hubSkillsExtension: map[string]any{"directoryRead": true}},
 	}
+	if !modern {
+		// logging: the servers' log lines are relayed during a call
+		// (hub_notes.go), at the level the client sets. A 2026-07-28 client is
+		// told none of it: the feature is deprecated in that revision
+		// (SEP-2577), a level travels per request in _meta.logLevel, and the
+		// hub answers logging/setLevel with 404 for one (hubMCPCall). What it
+		// declares and what it serves agree only if it says nothing.
+		caps["logging"] = map[string]any{}
+	}
+	return caps
 }
 
 // hubServerInfo is the hub as it names itself: `initialize`'s serverInfo,
@@ -155,7 +169,7 @@ func hubDiscover(r *http.Request, agent string) map[string]any {
 		// know
 		"resultType":        mcpResultType,
 		"supportedVersions": hubMCPVersions,
-		"capabilities":      hubCapabilities(),
+		"capabilities":      hubCapabilities(modernOf(r)),
 		"instructions":      hubInstructions(r, agent),
 		"ttlMs":             hubDiscoverTTLMs,
 		"cacheScope":        hubDiscoverCacheScope,

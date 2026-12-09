@@ -24,10 +24,9 @@ const hubElsewhere = "192.0.2.7:4000"
 // revision it speaks, the capabilities it declares, and who it is.
 const hubModernMeta = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"conformance","version":"1.0.0"}}`
 
-// hubModernHeader is the header a 2026-07-28 client sends the same version
-// in: the hub reads a request's era from it, not from the body
-// (hub_modern.go).
-var hubModernHeader = []string{hubProtocolVersionHeader, mcpVersionModern}
+// hubModernHeader is what a 2026-07-28 client sends a server/discover with: the
+// version, and the method (streamable-http, Standard Request Headers).
+var hubModernHeader = []string{hubProtocolVersionHeader, mcpVersionModern, hubMethodHeader, "server/discover"}
 
 // hubDiscoverBody is a server/discover request of a modern client, which is
 // the first request a modern client sends.
@@ -99,7 +98,7 @@ func TestHubDiscoverServesTheRevision(t *testing.T) {
 	withHub(t, f)
 	h := lanGuard(New().Handler())
 
-	result, _ := hubResultOf(t, hubPost(h, "claude", here, hubDiscoverBody, hubModernHeader...))
+	result, _ := hubResultOf(t, hubEraPost(h, "claude", mcpVersionModern, hubDiscoverBody))
 	var got struct {
 		ResultType        string         `json:"resultType"`
 		SupportedVersions []string       `json:"supportedVersions"`
@@ -121,11 +120,17 @@ func TestHubDiscoverServesTheRevision(t *testing.T) {
 	if want := []string{"2026-07-28", "2025-06-18", "2025-03-26", "2024-11-05"}; !slices.Equal(got.SupportedVersions, want) {
 		t.Errorf("supportedVersions = %v, want %v", got.SupportedVersions, want)
 	}
-	// the capabilities initialize gives, by the names the schema has for them
-	for _, c := range []string{"tools", "resources", "extensions", "logging"} {
+	// the capabilities initialize gives, by the names the schema has for them —
+	// but for logging: a 2026-07-28 client is told none of it, since the
+	// feature is deprecated there and logging/setLevel is answered 404 for it
+	// (hubCapabilities, hubMCPCall)
+	for _, c := range []string{"tools", "resources", "extensions"} {
 		if _, ok := got.Capabilities[c]; !ok {
 			t.Errorf("capabilities has no %q: %v", c, got.Capabilities)
 		}
+	}
+	if _, ok := got.Capabilities["logging"]; ok {
+		t.Errorf("capabilities declares logging to a modern client: %v", got.Capabilities)
 	}
 	if got.TTLMs != hubDiscoverTTLMs || got.TTLMs < 0 {
 		t.Errorf("ttlMs = %d, want %d", got.TTLMs, hubDiscoverTTLMs)
@@ -162,7 +167,7 @@ func TestHubDiscoverNeedsNoHandshake(t *testing.T) {
 
 	// no initialize, no Mcp-Session-Id, and no _meta is needed for the
 	// answer itself to be a DiscoverResult
-	w := hubPost(h, "claude", here, hubDiscoverBody, hubModernHeader...)
+	w := hubEraPost(h, "claude", mcpVersionModern, hubDiscoverBody)
 	if sid := w.Header().Get("Mcp-Session-Id"); sid != "" {
 		t.Errorf("server/discover was given a session: %q", sid)
 	}
@@ -203,14 +208,31 @@ func TestHubDiscoverSharesTheInitializeAnswer(t *testing.T) {
 	h := lanGuard(New().Handler())
 
 	init := hubFieldsOf(t, hubPost(h, "claude", here, hubRequestBody(1, "initialize", `"protocolVersion":"2025-06-18"`, "")))
-	disc := hubFieldsOf(t, hubPost(h, "claude", here, hubDiscoverBody, hubModernHeader...))
-	for _, field := range []string{"capabilities", "instructions"} {
-		var a, b any
-		json.Unmarshal(init[field], &a)
-		json.Unmarshal(disc[field], &b)
-		if !reflect.DeepEqual(a, b) {
-			t.Errorf("%s differs:\ninitialize: %s\nserver/discover: %s", field, init[field], disc[field])
-		}
+	disc := hubFieldsOf(t, hubEraPost(h, "claude", mcpVersionModern, hubDiscoverBody))
+	// the instructions are one answer to both eras
+	var sayInit, sayModern any
+	json.Unmarshal(init["instructions"], &sayInit)
+	json.Unmarshal(disc["instructions"], &sayModern)
+	if !reflect.DeepEqual(sayInit, sayModern) {
+		t.Errorf("instructions differ:\ninitialize: %s\nserver/discover: %s", init["instructions"], disc["instructions"])
+	}
+	// the capabilities are one function's answer too (hubCapabilities), and
+	// the era decides its one era-dependent key: logging, which a modern client
+	// is not told of and whose setLevel it is answered 404 for
+	var legacy, modern map[string]json.RawMessage
+	json.Unmarshal(init["capabilities"], &legacy)
+	json.Unmarshal(disc["capabilities"], &modern)
+	if _, ok := modern["logging"]; ok {
+		t.Errorf("server/discover declares logging: %s", disc["capabilities"])
+	}
+	if _, ok := legacy["logging"]; !ok {
+		t.Errorf("initialize declares no logging: %s", init["capabilities"])
+	}
+	delete(legacy, "logging")
+	la, _ := json.Marshal(legacy)
+	ma, _ := json.Marshal(modern)
+	if string(la) != string(ma) {
+		t.Errorf("capabilities differ but for logging:\ninitialize: %s\nserver/discover: %s", init["capabilities"], disc["capabilities"])
 	}
 	// the identity initialize gives as serverInfo, server/discover gives in
 	// the result's _meta, which is where a client without initialize reads
@@ -247,7 +269,7 @@ func TestHubModernResultsCarryResultType(t *testing.T) {
 		{"tools/call", `"name":"fs__read","arguments":{}`},
 		{"server/discover", ""},
 	} {
-		w := hubPost(h, "claude", here, hubRequestBody(3, c.method, c.params, hubModernMeta), hubModernHeader...)
+		w := hubEraPost(h, "claude", mcpVersionModern, hubRequestBody(3, c.method, c.params, hubModernMeta))
 		result, fields := hubResultOf(t, w)
 		if string(fields["resultType"]) != `"complete"` {
 			t.Errorf("%s: resultType = %s, want \"complete\": %s", c.method, fields["resultType"], result)
@@ -255,7 +277,7 @@ func TestHubModernResultsCarryResultType(t *testing.T) {
 	}
 	// a Library server's result is passed through with the field added, not
 	// rewritten: what it said is still there
-	result, _ := hubResultOf(t, hubPost(h, "claude", here, hubRequestBody(4, "tools/call", `"name":"fs__read","arguments":{}`, hubModernMeta), hubModernHeader...))
+	result, _ := hubResultOf(t, hubEraPost(h, "claude", mcpVersionModern, hubRequestBody(4, "tools/call", `"name":"fs__read","arguments":{}`, hubModernMeta)))
 	if !strings.Contains(string(result), "ran fs read") {
 		t.Errorf("the server's result lost: %s", result)
 	}

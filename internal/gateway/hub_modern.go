@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"slices"
@@ -30,6 +32,19 @@ const (
 	// must carry (io.modelcontextprotocol/clientCapabilities): a server MUST
 	// NOT rely on a capability the client hasn't declared (basic/index#_meta).
 	mcpClientCapabilitiesMeta = "io.modelcontextprotocol/clientCapabilities"
+	// mcpSubscriptionIdMeta is the _meta key a subscriptions/listen stream
+	// tags every message of it with (io.modelcontextprotocol/subscriptionId,
+	// basic/index#_meta): the acknowledgment that opens the stream and the
+	// result that closes it both carry it, so a client can tell two
+	// subscriptions apart.
+	mcpSubscriptionIdMeta = "io.modelcontextprotocol/subscriptionId"
+	// hubMethodHeader and hubNameHeader are the standard request headers of
+	// 2026-07-28: the method, and the name or URI the request acts on
+	// (streamable-http, Standard Request Headers). They are REQUIRED, and MUST
+	// agree with the body, so an intermediary routing on one of them and a
+	// server acting on the other can't disagree (Server Validation).
+	hubMethodHeader = "Mcp-Method"
+	hubNameHeader   = "Mcp-Name"
 )
 
 // modernOf is whether r comes from a 2026-07-28 or later client: it carries
@@ -79,6 +94,17 @@ func hubModernAnswer(r *http.Request, m mcpMessage) map[string]any {
 	}
 	if _, ok := meta[mcpClientCapabilitiesMeta]; !ok {
 		return hubRefuse(r, http.StatusBadRequest, -32602, "Invalid params: the request's params._meta has no "+mcpClientCapabilitiesMeta, nil)
+	}
+	// the standard request headers are REQUIRED of a modern request, and MUST
+	// agree with the body: a missing or disagreeing one is -32020 and a 400
+	// (streamable-http, Standard Request Headers and Server Validation)
+	if got := hubHeaderValue(r.Header.Get(hubMethodHeader)); got != m.Method {
+		return hubRefuse(r, http.StatusBadRequest, -32020, "Header mismatch: "+hubMethodHeader+" header value '"+got+"' does not match body value '"+m.Method+"'", nil)
+	}
+	if name, named := mcpHeaderName(m); named {
+		if got := hubHeaderValue(r.Header.Get(hubNameHeader)); got != name {
+			return hubRefuse(r, http.StatusBadRequest, -32020, "Header mismatch: "+hubNameHeader+" header value '"+got+"' does not match body value '"+name+"'", nil)
+		}
 	}
 	if header != version {
 		return hubRefuse(r, http.StatusBadRequest, -32020, "Header mismatch: "+hubProtocolVersionHeader+" header value '"+header+"' does not match body value '"+version+"'", nil)
@@ -165,4 +191,97 @@ func withCachingAttributes(result any) any {
 		m["cacheScope"] = hubSkillsExtCacheScope
 	}
 	return result
+}
+
+// hubRemovedInModern is whether the 2026-07-28 revision removed method: the
+// handshake it replaced with per-request _meta, and the two RPCs it replaced
+// with _meta.logLevel (2026-07-28 Key Changes 2 and 5). They stay served to a
+// legacy client, which is how a dual-era server keeps one era and serves the
+// other at the same address.
+func hubRemovedInModern(method string) bool {
+	switch method {
+	case "initialize", "ping", "logging/setLevel":
+		return true
+	}
+	return false
+}
+
+// hubListen answers subscriptions/listen, which 2026-07-28 put in place of the
+// HTTP GET stream and resources/subscribe (Key Changes 4). The hub's lists are
+// the Library's and don't change while a stream is open, so it acknowledges the
+// subscription with the empty set of notification types it will honor, then
+// closes it with the result the revision defines for a subscription the server
+// ends (SubscriptionsListenResult). A client that wants the next change
+// subscribes again rather than holding a stream nothing will write to.
+func hubListen(r *http.Request) (any, map[string]any) {
+	x, _ := r.Context().Value(mcpExchangeKey{}).(*mcpExchange)
+	if x == nil || !x.canStream {
+		// this method's answer is an event stream, and the request takes none
+		// back: there is nothing to write it as
+		return nil, map[string]any{"code": -32601, "message": "subscriptions/listen is answered as an event stream: send Accept: text/event-stream"}
+	}
+	id := "magpie-" + rand.Text()
+	// the acknowledgment is the first message on the stream, and carries the
+	// id every message of this subscription is tagged with
+	x.send(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/subscriptions/acknowledged",
+		"params": map[string]any{
+			"_meta": map[string]any{mcpSubscriptionIdMeta: id},
+			// the empty subset: none of the types asked for is honored, since
+			// nothing on the hub's lists changes while the stream is open
+			"notifications": map[string]any{},
+		},
+	})
+	// serveMCP sends this on the stream x.send began (x.streamed): the result
+	// that closes a subscription the server ended, tagged with the same id
+	return map[string]any{
+		"resultType": mcpResultType,
+		"_meta":      map[string]any{mcpSubscriptionIdMeta: id},
+	}, nil
+}
+
+// hubHeaderValue is a standard header's value as the body value it must agree
+// with: a client carries one outside the header-safe set as the Base64 sentinel
+// =?base64?<value>?=, and a server MUST decode it before comparing it to the
+// body (streamable-http, Value Encoding). A value without the sentinel, which
+// is the common case, is compared as it came; one whose sentinel doesn't
+// decode is left alone, and so doesn't match, which is -32020.
+func hubHeaderValue(v string) string {
+	rest, ok := strings.CutPrefix(v, "=?base64?")
+	if !ok {
+		return v
+	}
+	b64, ok := strings.CutSuffix(rest, "?=")
+	if !ok {
+		return v
+	}
+	b, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return v
+	}
+	return string(b)
+}
+
+// mcpHeaderName is the value Mcp-Name must carry for m: params.name for
+// tools/call and params.uri for resources/read, and none for a method that
+// names no resource (streamable-http's table has those three, and the third of
+// them, prompts/get, is a method this hub doesn't serve).
+func mcpHeaderName(m mcpMessage) (string, bool) {
+	switch m.Method {
+	case "tools/call", "resources/read":
+	default:
+		return "", false
+	}
+	var p struct {
+		Name string `json:"name"`
+		URI  string `json:"uri"`
+	}
+	if json.Unmarshal(m.Params, &p) != nil {
+		return "", true
+	}
+	if m.Method == "resources/read" {
+		return p.URI, true
+	}
+	return p.Name, true
 }

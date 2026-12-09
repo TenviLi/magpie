@@ -332,11 +332,27 @@ func hubSkillsExtNameOK(n string) bool {
 // hubSkillFileURI is where a skill's file is: skill://<name>/<path>, each
 // segment of the path escaped as a URI's is.
 func hubSkillFileURI(name, file string) string {
-	segs := strings.Split(file, "/")
+	return hubSkillURI + name + "/" + hubSkillEscaped(file)
+}
+
+// hubSkillDirURI is where a skill's directory is: skill://<name> for its root,
+// and skill://<name>/<path> under it, with no trailing slash (SEP-2640,
+// Directory resources).
+func hubSkillDirURI(name, dir string) string {
+	if dir == "" {
+		return hubSkillURI + name
+	}
+	return hubSkillURI + name + "/" + hubSkillEscaped(dir)
+}
+
+// hubSkillEscaped is a path inside a skill as a URI's: each segment escaped as
+// a URI's is, the separators kept.
+func hubSkillEscaped(p string) string {
+	segs := strings.Split(p, "/")
 	for i, s := range segs {
 		segs[i] = url.PathEscape(s)
 	}
-	return hubSkillURI + name + "/" + strings.Join(segs, "/")
+	return strings.Join(segs, "/")
 }
 
 // hubSkillLocate is the skill and the file in it that uri names, with uri as
@@ -624,7 +640,7 @@ func hubSkillsExtResourcesRead(r *http.Request, agent string, params json.RawMes
 	}
 	name, _, canonical, ok := hubSkillLocate(p.URI)
 	if !ok {
-		return nil, hubSkillsExtNoResource(p.URI, "")
+		return nil, hubSkillsExtNoResource(r, p.URI, "")
 	}
 	s, why, err := hubSkillsExtSkill(agent, name)
 	if err != nil {
@@ -632,13 +648,13 @@ func hubSkillsExtResourcesRead(r *http.Request, agent string, params json.RawMes
 	}
 	f, served := s.files[canonical]
 	if why != "" || !served {
-		return nil, hubSkillsExtNoResource(p.URI, why)
+		return nil, hubSkillsExtNoResource(r, p.URI, why)
 	}
 	b, given := s.bytes[f.path]
 	if !given {
 		// the Library gives the skill without the file now: nothing is served at
-		// its URI, which is what -32002 says
-		return nil, hubSkillsExtNoResource(p.URI, "the Library gives its skill without it")
+		// its URI, which is what the era's not-found code says
+		return nil, hubSkillsExtNoResource(r, p.URI, "the Library gives its skill without it")
 	}
 	c := map[string]any{"uri": canonical, "mimeType": f.mime}
 	if hubSkillText(f.mime) && utf8.Valid(b) && !bytes.ContainsRune(b, 0) {
@@ -660,16 +676,185 @@ func hubSkillsExtResourcesRead(r *http.Request, agent string, params json.RawMes
 // hubSkillsExtNoResource is the error for a URI the extension serves nothing
 // at, with why when the skill it names isn't served.
 //
-// -32002 is the base protocol's code for a resource that isn't there, which is
-// what magpie answers with: the base protocol it speaks (2025-06-18) has that
-// code, while the extension's own methods use -32602, as the SEP says. The base
-// protocol changes this to -32602 from 2026-07-28 on, so magpie answers -32602
-// here once it speaks that version, changed together with the rest of its
-// resources/read errors.
-func hubSkillsExtNoResource(uri, why string) map[string]any {
+// The code is the era's. -32002 is what 2025-11-25 and earlier call a resource
+// that isn't there; 2026-07-28 replaced it with -32602 and says an
+// implementation of that revision MUST NOT emit -32002 (basic/index, error
+// codes). So a request carrying that revision is answered -32602 — which is
+// what this function's comment has promised since it was written — and a
+// legacy one keeps -32002, the code of the revision it speaks.
+func hubSkillsExtNoResource(r *http.Request, uri, why string) map[string]any {
+	code := -32002
+	if modernOf(r) {
+		code = -32602
+	}
 	say := "no resource is served at " + uri
 	if why != "" {
 		say += ": " + why
 	}
-	return map[string]any{"code": -32002, "message": say}
+	return map[string]any{"code": code, "message": say}
+}
+
+// hubSkillsExtDirMIME is the type a directory resource has (SEP-2640, Directory
+// resources): the one mark that tells a client a resource is a directory it may
+// read with resources/directory/read.
+const hubSkillsExtDirMIME = "inode/directory"
+
+// hubSkillsExtChild is one direct child of a directory in a skill: a file with
+// its type and size, or a subdirectory, whose size nothing states.
+type hubSkillsExtChild struct {
+	uri, name, mime string
+	size            int
+	isDir           bool
+}
+
+// hubSkillsExtDirOf is the directory a file's path is in, "" for the skill's
+// own root.
+func hubSkillsExtDirOf(file string) string {
+	if i := strings.LastIndex(file, "/"); i >= 0 {
+		return file[:i]
+	}
+	return ""
+}
+
+// hubSkillsExtIsDir is whether dir is a directory of a skill whose files are
+// files: the skill's root, or a directory some file of it is under.
+func hubSkillsExtIsDir(files map[string]hubSkillsExtFile, dir string) bool {
+	if dir == "" {
+		return true
+	}
+	for _, f := range files {
+		for d := hubSkillsExtDirOf(f.path); d != ""; d = hubSkillsExtDirOf(d) {
+			if d == dir {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hubSkillsExtChildren is the direct children of dir in skill name, by URI: the
+// files whose path's directory is dir, and the subdirectories a file of the
+// skill is under. It is not recursive — a client descends by asking again —
+// and a directory is a resource whether or not resources/list lists it
+// (SEP-2640, Directory resources).
+func hubSkillsExtChildren(name string, files map[string]hubSkillsExtFile, dir string) []hubSkillsExtChild {
+	var out []hubSkillsExtChild
+	seen := map[string]bool{}
+	for uri, f := range files {
+		if hubSkillsExtDirOf(f.path) == dir {
+			out = append(out, hubSkillsExtChild{uri: uri, name: path.Base(f.path), mime: f.mime, size: f.size})
+		}
+		for d := hubSkillsExtDirOf(f.path); d != ""; d = hubSkillsExtDirOf(d) {
+			if hubSkillsExtDirOf(d) != dir || seen[d] {
+				continue
+			}
+			seen[d] = true
+			out = append(out, hubSkillsExtChild{uri: hubSkillDirURI(name, d), name: path.Base(d), mime: hubSkillsExtDirMIME, isDir: true})
+		}
+	}
+	slices.SortFunc(out, func(a, b hubSkillsExtChild) int { return strings.Compare(a.uri, b.uri) })
+	return out
+}
+
+// hubSkillDirLocate is the skill and the directory in it that uri names, with
+// uri as this server writes it: the skill's root (skill://<name>) or a path
+// under it. Whether that path is a directory at all is the caller's to check:
+// one that names a file is no directory, and is answered the same -32602 an
+// unknown one is (hubSkillsExtDirectoryRead).
+func hubSkillDirLocate(uri string) (name, dir, canonical string, ok bool) {
+	rest, ok := strings.CutPrefix(uri, hubSkillURI)
+	if !ok {
+		return "", "", "", false
+	}
+	name, escaped, _ := strings.Cut(rest, "/")
+	if name == "" {
+		return "", "", "", false
+	}
+	if escaped == "" {
+		return name, "", hubSkillURI + name, true
+	}
+	segs := strings.Split(escaped, "/")
+	out := make([]string, 0, len(segs))
+	for _, s := range segs {
+		d, err := url.PathUnescape(s)
+		if err != nil || d == "" || d == "." || d == ".." || strings.ContainsAny(d, "/\\") {
+			return "", "", "", false
+		}
+		out = append(out, d)
+	}
+	dir = strings.Join(out, "/")
+	return name, dir, hubSkillDirURI(name, dir), true
+}
+
+// hubSkillsExtNoDirectory is the error for a URI that is no directory of a
+// skill this extension serves. -32602 is the extension's code for a URI that
+// names nothing it serves, and the one resources/directory/read gives both for
+// a URI that doesn't exist and for one that exists but is not a directory
+// (SEP-2640, resources/directory/read).
+func hubSkillsExtNoDirectory(uri, why string) map[string]any {
+	say := "no directory is served at " + uri
+	if why != "" {
+		say += ": " + why
+	}
+	return map[string]any{"code": -32602, "message": say}
+}
+
+// hubSkillsExtDirectoryRead answers resources/directory/read: the direct
+// children of a directory in a skill the extension serves, as the Resource
+// objects resources/list gives them, paged by the same contract. It is here
+// because a skill's instructions name directories rather than files ("pick the
+// template from templates/"), and resources/list can't answer for one subtree
+// (SEP-2640, Directory Listing). Declaring directoryRead commits the server to
+// answering it for every directory of the skills it serves as individual files
+// — every level a served skill's files are under, listed in resources/list or
+// not.
+func hubSkillsExtDirectoryRead(r *http.Request, agent string, params json.RawMessage) (any, map[string]any) {
+	if e := hubSkillsExtGive(r, "resources/directory/read"); e != nil {
+		return nil, e
+	}
+	var p struct {
+		URI    string `json:"uri"`
+		Cursor string `json:"cursor"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, map[string]any{"code": -32602, "message": `resources/directory/read takes {"uri": "skill://<name>[/<directory>]", "cursor": "<the nextCursor of the page before>"}: ` + err.Error()}
+	}
+	name, dir, _, ok := hubSkillDirLocate(p.URI)
+	if !ok {
+		return nil, hubSkillsExtNoDirectory(p.URI, "")
+	}
+	s, why, err := hubSkillsExtSkill(agent, name)
+	if err != nil {
+		return nil, map[string]any{"code": -32603, "message": "resources/directory/read: magpie couldn't read its Library: " + err.Error()}
+	}
+	if why != "" {
+		return nil, hubSkillsExtNoDirectory(p.URI, why)
+	}
+	if !hubSkillsExtIsDir(s.files, dir) {
+		return nil, hubSkillsExtNoDirectory(p.URI, "it names no directory of "+name+": a file is there, and only a directory can be read this way")
+	}
+	page, next, err := hubSkillsExtPage(hubSkillsExtChildren(name, s.files, dir), func(c hubSkillsExtChild) string { return c.uri }, p.Cursor, hubSkillsExtResourcesPerPage)
+	if err != nil {
+		return nil, map[string]any{"code": -32602, "message": "resources/directory/read: " + err.Error()}
+	}
+	out := make([]map[string]any, 0, len(page))
+	for _, c := range page {
+		res := map[string]any{"uri": c.uri, "name": c.name, "mimeType": c.mime}
+		if !c.isDir {
+			res["size"] = c.size
+		}
+		out = append(out, res)
+	}
+	res := map[string]any{
+		"resultType": "complete",
+		"resources":  out,
+		// the cache attributes resources/list carries, for the same reason:
+		// the children are what this caller is given (SEP-2549)
+		"ttlMs":      hubSkillsExtTTLMs,
+		"cacheScope": hubSkillsExtCacheScope,
+	}
+	if next != "" {
+		res["nextCursor"] = next
+	}
+	return res, nil
 }

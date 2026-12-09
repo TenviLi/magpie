@@ -1009,6 +1009,14 @@ func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (result
 	if rpcErr = hubModernAnswer(r, m); rpcErr != nil {
 		return nil, rpcErr
 	}
+	// a method the modern revision removed: initialize, ping and
+	// logging/setLevel are gone from 2026-07-28 (Key Changes 2 and 5), so a
+	// modern client that sends one is told there is no such method — with the
+	// 404 the transport asks for — while a legacy client keeps all three,
+	// which is what serving both eras means
+	if modern && hubRemovedInModern(m.Method) {
+		return nil, hubUnknownMethod(r, m)
+	}
 	switch m.Method {
 	case "initialize", "server/discover", "tools/list":
 		hubMeet(r, agent)
@@ -1021,7 +1029,7 @@ func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (result
 		// client too (hub_discover.go): one answer for both eras
 		return map[string]any{
 			"protocolVersion": mcpVersion(m),
-			"capabilities":    hubCapabilities(),
+			"capabilities":    hubCapabilities(modern),
 			"serverInfo":      hubServerInfo(r),
 			"instructions":    hubInstructions(r, agent),
 		}, nil
@@ -1031,6 +1039,12 @@ func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (result
 		return map[string]any{}, nil
 	case "logging/setLevel":
 		return hubSetLevel(r, agent, m.Params)
+	case "subscriptions/listen":
+		if modern {
+			return hubListen(r)
+		}
+		// a legacy client has no such method: it falls through to
+		// method-not-found, as it always did
 	case "skills/list":
 		return hubSkillsExtList(r, agent, m.Params)
 	case "skills/get":
@@ -1039,6 +1053,8 @@ func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (result
 		return hubSkillsExtResourcesList(r, agent, m.Params)
 	case "resources/read":
 		return hubSkillsExtResourcesRead(r, agent, m.Params)
+	case "resources/directory/read":
+		return hubSkillsExtDirectoryRead(r, agent, m.Params)
 	case "tools/list":
 		ts := hubTools(r.Context(), agent)
 		where := hubWhere(r)
