@@ -28,8 +28,8 @@ import (
 // every agent, a URL reached with magpie's sign-in) are the library's to
 // run (library/mcp_hub.go), which sets MCPHub. It is guarded as
 // magpie's other MCP servers are (serveMCP), and each call is held to the
-// calling gateway key's limit (reserveFor). Tools only, for now: no
-// resources or prompts.
+// calling gateway key's limit (reserveFor). Tools, and the Library's skills
+// as resources (hub_skills_extension.go): no prompts.
 
 // HubMCPPath is where the hub is served, the agent's id after it.
 const HubMCPPath = "/mcp/magpie/hub/"
@@ -1037,7 +1037,14 @@ func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (any, m
 			"protocolVersion": mcpVersion(m),
 			// logging: the servers' log lines are relayed during a call
 			// (hub_notes.go), at the level the client sets
-			"capabilities": map[string]any{"tools": map[string]any{"listChanged": true}, "logging": map[string]any{}},
+			"capabilities": map[string]any{
+				"tools":   map[string]any{"listChanged": true},
+				"logging": map[string]any{},
+				// the skills extension, and the resources capability it
+				// requires (hub_skills_extension.go: no directoryRead, and why)
+				"resources":  map[string]any{"listChanged": false},
+				"extensions": map[string]any{hubSkillsExtension: map[string]any{}},
+			},
 			"serverInfo":   map[string]any{"name": "magpie", "title": title, "version": Version},
 			"instructions": say,
 		}, nil
@@ -1045,6 +1052,14 @@ func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (any, m
 		return map[string]any{}, nil
 	case "logging/setLevel":
 		return hubSetLevel(r, agent, m.Params)
+	case "skills/list":
+		return hubSkillsExtList(r, agent)
+	case "skills/get":
+		return hubSkillsExtGet(r, agent, m.Params)
+	case "resources/list":
+		return hubSkillsExtResourcesList(r, agent)
+	case "resources/read":
+		return hubSkillsExtResourcesRead(r, agent, m.Params)
 	case "tools/list":
 		ts := hubTools(r.Context(), agent)
 		where := hubWhere(r)

@@ -150,7 +150,7 @@ func TestHubGivesSkillsToAnotherComputer(t *testing.T) {
 		t.Fatalf("the list: %+v", m)
 	}
 	m := get(HubMCPAll, `{"name":"deploy"}`)
-	if txt := m.text(); m.Result.IsError || !strings.Contains(txt, "Run scripts/ship.sh.") || !strings.Contains(txt, "scripts/ship.sh (23 bytes, runs)") || !strings.Contains(txt, "Too big to give: model.bin") || strings.Contains(txt, "SKILL.md (") {
+	if txt := m.text(); m.Result.IsError || !strings.Contains(txt, "Run scripts/ship.sh.") || !strings.Contains(txt, "scripts/ship.sh (23 bytes, runs)") || !strings.Contains(txt, "Not given: model.bin") || strings.Contains(txt, "SKILL.md (") {
 		t.Fatalf("SKILL.md: %+v", m)
 	}
 	if m := get(HubMCPAll, `{"name":"deploy","file":"./scripts/ship.sh"}`); m.Result.IsError || m.text() != "#!/bin/sh\necho shipped\n" {
@@ -161,10 +161,10 @@ func TestHubGivesSkillsToAnotherComputer(t *testing.T) {
 	}
 	for file, want := range map[string]string{
 		"assets/logo.png":     "is not text",
-		"model.bin":           "too big",
-		"../../etc/passwd":    "has no file etc/passwd",
-		"/etc/passwd":         "has no file etc/passwd",
-		"..\\..\\etc\\passwd": "has no file etc/passwd",
+		"model.bin":           "isn't given here: it is too big, or it couldn't be read",
+		"../../etc/passwd":    "no file etc/passwd",
+		"/etc/passwd":         "no file etc/passwd",
+		"..\\..\\etc\\passwd": "no file etc/passwd",
 	} {
 		if m := get(HubMCPAll, fmt.Sprintf(`{"name":"deploy","file":%q}`, file)); !m.Result.IsError || !strings.Contains(m.text(), want) {
 			t.Errorf("file %s: %+v", file, m)

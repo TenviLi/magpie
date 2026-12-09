@@ -66,6 +66,9 @@ func (theHub) RemoteSkill(agentID, name string) (gateway.RemoteSkill, gateway.Re
 		return gateway.RemoteSkill{}, gateway.RemoteSkillFiles{}, false
 	}
 	c := readSkillsMax([]string{dir}, maxSharedFile, maxSharedAll)[0]
-	return gateway.RemoteSkill{Name: s.Name, About: m.Description, Manual: m.Manual},
+	// the front matter as written, for the MCP skills extension (SEP-2640):
+	// from the bytes already read, so it is the SKILL.md the files carry
+	front, _ := parseFront(c.Files["SKILL.md"])
+	return gateway.RemoteSkill{Name: s.Name, About: m.Description, Manual: m.Manual, Frontmatter: front},
 		gateway.RemoteSkillFiles{Files: c.Files, Exec: c.Exec, Left: c.Left}, true
 }

@@ -2,6 +2,7 @@ package library
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -267,5 +268,45 @@ func TestCarryOldBundleKeepsSkillGroups(t *testing.T) {
 	}
 	if again, _ := Collect(); again.SkillGroups == nil || len(*again.SkillGroups) != 0 {
 		t.Errorf("no groups carried as %+v, not an empty list", again.SkillGroups)
+	}
+}
+
+// A file of a skill's folder that can't be read is out of Files and recorded
+// in Left, which is the one record of what a skill has that isn't given: a
+// failed read means unknown, never a skill with no such file. One entry over
+// MCP (the skills extension, SEP-2640) must list every file of its skill, so
+// the extension serves no skill whose Left isn't empty rather than publish a
+// manifest with a file missing.
+//
+// The key bit is taken away rather than the file removed: a file gone before
+// readSkills walks into the folder is never walked to, and reads nothing to
+// fail on. A run as root reads through the bits, and Windows doesn't take a
+// file's read permission away, so it is skipped there.
+func TestReadSkillsRecordsAFileItCouldNotRead(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("a file's read permission takes nothing away here")
+	}
+	dir := filepath.Join(t.TempDir(), "deploy")
+	write(t, filepath.Join(dir, "SKILL.md"), "---\nname: deploy\ndescription: Ships the site\n---\n")
+	write(t, filepath.Join(dir, "kept.txt"), "kept\n")
+	locked := filepath.Join(dir, "locked.txt")
+	write(t, locked, "can't be read\n")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o644) })
+
+	c := readSkills([]string{dir})[0]
+	if _, ok := c.Files["locked.txt"]; ok {
+		t.Fatalf("a file that couldn't be read is in Files: %v", slices.Sorted(maps.Keys(c.Files)))
+	}
+	if !slices.Contains(c.Left, "locked.txt") {
+		t.Fatalf("a file that couldn't be read isn't recorded as not given: Files %v, Left %v", slices.Sorted(maps.Keys(c.Files)), c.Left)
+	}
+	if _, ok := c.Files["kept.txt"]; !ok {
+		t.Errorf("a file beside it that could be read went too: %v", slices.Sorted(maps.Keys(c.Files)))
+	}
+	if got := c.Left; !slices.Equal(got, []string{"locked.txt"}) {
+		t.Errorf("Left = %v, want only the file that couldn't be read", got)
 	}
 }

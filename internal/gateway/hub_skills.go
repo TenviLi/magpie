@@ -35,10 +35,18 @@ const hubSkillTool = "get_skill"
 type RemoteSkill struct {
 	Name, About string
 	Manual      bool
+	// Frontmatter is its SKILL.md's front matter as its author wrote it,
+	// rendered as JSON values: every field, for the skills extension the
+	// router serves over MCP (SEP-2640, hub_skills_extension.go), whose
+	// entry for a skill carries it verbatim. nil when it can't be carried
+	// unchanged (library.parseFront), and a skill the extension leaves out
+	// for that.
+	Frontmatter map[string]any
 }
 
 // RemoteSkillFiles are a skill's files, by their path in its folder with
-// /: Exec those that run, Left those too big to give.
+// /: Exec those that run, Left those not given here: too big, or couldn't be
+// read.
 type RemoteSkillFiles struct {
 	Files      map[string][]byte
 	Exec, Left []string
@@ -250,8 +258,10 @@ func hubSkillGet(agent string, args []byte) any {
 	b, ok := fs.Files[file]
 	if !ok {
 		if slices.Contains(fs.Left, file) {
-			return toolResult(file+" of the skill "+k.Name+" is too big to give here.", true)
+			return toolResult(file+" of the skill "+k.Name+" isn't given here: it is too big, or it couldn't be read.", true)
 		}
+		// Left was checked above: a file that couldn't be read is there, so
+		// this is one the skill doesn't have
 		return toolResult("the skill "+k.Name+" has no file "+file+"; its files: "+strings.Join(hubSkillFileList(fs, false), ", "), true)
 	}
 	if !utf8.Valid(b) || slices.Contains(b, 0) {
@@ -277,7 +287,7 @@ func hubSkillMain(k RemoteSkill, fs RemoteSkillFiles) string {
 		b.WriteString(" Its other files: " + strings.Join(others, ", ") + ".")
 	}
 	if len(fs.Left) > 0 {
-		b.WriteString(" Too big to give: " + strings.Join(fs.Left, ", ") + ".")
+		b.WriteString(" Not given: " + strings.Join(fs.Left, ", ") + " (too big, or it couldn't be read).")
 	}
 	b.WriteString("\n\n")
 	if md, ok := fs.Files["SKILL.md"]; ok {

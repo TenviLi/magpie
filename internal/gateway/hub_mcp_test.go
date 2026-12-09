@@ -173,8 +173,14 @@ func TestHubMCPListsAndRoutes(t *testing.T) {
 	if got := f.ran(); strings.Join(got, "|") != `claude my.server do it {"q":"x"}|codex fs read {}` {
 		t.Errorf("ran %q", got)
 	}
-	if m := readMCP(t, hubPost(h, "claude", here, `{"jsonrpc":"2.0","id":4,"method":"resources/list"}`)); m.Error == nil || m.Error.Code != -32601 {
+	// resources exist now (the skills extension, hub_skills_extension.go), but
+	// not for an agent on this computer: it has the skills in its own folder.
+	// A method the hub doesn't serve at all is still method not found.
+	if m := readMCP(t, hubPost(h, "claude", here, `{"jsonrpc":"2.0","id":4,"method":"resources/list"}`)); m.Error == nil || m.Error.Code != -32603 || strings.Contains(m.Error.Message, "skill://") {
 		t.Errorf("resources/list: %+v", m)
+	}
+	if m := readMCP(t, hubPost(h, "claude", here, `{"jsonrpc":"2.0","id":5,"method":"prompts/list"}`)); m.Error == nil || m.Error.Code != -32601 {
+		t.Errorf("prompts/list: %+v", m)
 	}
 }
 

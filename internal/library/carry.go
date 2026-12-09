@@ -345,6 +345,10 @@ func readSkillsMax(dirs []string, perFile, all int64) []*CarriedSkill {
 		}
 		data, err := os.ReadFile(f.p)
 		if err != nil {
+			// a file that couldn't be read isn't given, and is recorded as not
+			// given: a failed read means unknown, never "the skill has no such
+			// file", and Left is the one record of what isn't given
+			c.Left = append(c.Left, f.rel)
 			continue
 		}
 		if n := int64(len(data)); n > perFile || n > budget { // grew since

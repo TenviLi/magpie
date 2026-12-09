@@ -3,6 +3,7 @@ package library
 import (
 	"encoding/json"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -100,5 +101,64 @@ func TestSkillFrontMatterWrongTypeKeepsTheRest(t *testing.T) {
 	}
 	if n := nameFor("folder", m); n != "kept" {
 		t.Fatalf("name = %q, want its own", n)
+	}
+}
+
+// parseFront gives a SKILL.md's front matter as its author wrote it, for the
+// MCP skills extension (SEP-2640): every field, its values as YAML resolved
+// them, and nothing at all when JSON has no way to carry them unchanged — a
+// host compares an entry against the SKILL.md it reads, field by field, and
+// refuses the skill on any difference.
+func TestParseFrontCarriesFrontMatterAsWritten(t *testing.T) {
+	md := "---\n" +
+		"name: pdf-processing\n" +
+		"description: Extract, fill, and assemble PDF documents\n" +
+		"license: Apache-2.0\n" +
+		"compatibility: Needs python3\n" +
+		"metadata:\n  author: example-org\n  version: \"2.1.0\"\n" +
+		"allowed-tools: Read Write\n" +
+		"retries: 3\n" +
+		"enabled: true\n" +
+		"empty:\n" +
+		"tags: [pdf, forms]\n" +
+		"---\n\n# PDF\n"
+	got, ok := parseFront([]byte(md))
+	if !ok {
+		t.Fatal("front matter wasn't carried as written")
+	}
+	want := map[string]any{
+		"name":          "pdf-processing",
+		"description":   "Extract, fill, and assemble PDF documents",
+		"license":       "Apache-2.0",
+		"compatibility": "Needs python3",
+		"metadata":      map[string]any{"author": "example-org", "version": "2.1.0"},
+		"allowed-tools": "Read Write",
+		"retries":       int64(3),
+		"enabled":       true,
+		"empty":         nil,
+		"tags":          []any{"pdf", "forms"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("front matter = %#v, want %#v", got, want)
+	}
+	// a description with a colon, quoted as its author wrote it, and a
+	// description YAML would read as one value: neither is tidied
+	if got, ok := parseFront([]byte("---\nname: x\ndescription: 'Use it when: something'\n---\n")); !ok || got["description"] != "Use it when: something" {
+		t.Errorf("a quoted description = %v %v", got, ok)
+	}
+	for what, md := range map[string]string{
+		"a timestamp":                 "---\nname: x\nwhen: 2026-01-01\n---\n",
+		"binary":                      "---\nname: x\nblob: !!binary aGVsbG8=\n---\n",
+		"a key that isn't a string":   "---\n1: x\n---\n",
+		"a key twice":                 "---\nname: x\nname: y\n---\n",
+		"an alias of a map":           "---\nbase: &b\n  x: 1\nname: *b\n---\n",
+		"a merge key":                 "---\nbase: &b\n  x: 1\nname: y\n<<: *b\n---\n",
+		"a document that isn't a map": "- a\n- b\n",
+		"YAML that doesn't parse":     "---\nname: x\ndescription: Use it when: something\n---\n",
+		"no front matter":             "# only a body\n",
+	} {
+		if m, ok := parseFront([]byte(md)); ok {
+			t.Errorf("%s was carried as %v", what, m)
+		}
 	}
 }

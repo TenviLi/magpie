@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -232,23 +233,136 @@ func readMeta(dir string) (meta, bool) {
 	return parseMeta(b), true
 }
 
+// frontMatter is a SKILL.md's front matter as it is written, without the
+// body after it.
+func frontMatter(b []byte) (string, bool) {
+	s := strings.ReplaceAll(string(b), "\r\n", "\n")
+	rest, ok := strings.CutPrefix(s, "---\n")
+	if !ok {
+		return "", false
+	}
+	front, _, ok := strings.Cut(rest, "\n---")
+	return front, ok
+}
+
 // parseMeta reads a SKILL.md's front matter.
 func parseMeta(b []byte) meta {
 	var m meta
-	s := strings.ReplaceAll(string(b), "\r\n", "\n")
-	if rest, ok := strings.CutPrefix(s, "---\n"); ok {
-		if front, _, ok := strings.Cut(rest, "\n---"); ok {
-			// a front matter that isn't YAML says nothing of itself
-			// (#7988); a value of the wrong type leaves the rest read, as
-			// before (Manual: a disable-model-invocation that isn't a bool)
-			var te *yaml.TypeError
-			if err := yaml.Unmarshal([]byte(front), &m); err != nil && !errors.As(err, &te) {
-				m = meta{FrontmatterError: err.Error()}
-			}
+	if front, ok := frontMatter(b); ok {
+		// a front matter that isn't YAML says nothing of itself
+		// (#7988); a value of the wrong type leaves the rest read, as
+		// before (Manual: a disable-model-invocation that isn't a bool)
+		var te *yaml.TypeError
+		if err := yaml.Unmarshal([]byte(front), &m); err != nil && !errors.As(err, &te) {
+			m = meta{FrontmatterError: err.Error()}
 		}
 	}
 	m.Name, m.Description = strings.TrimSpace(m.Name), strings.Join(strings.Fields(m.Description), " ")
 	return m
+}
+
+// parseFront is a SKILL.md's front matter as its author wrote it, rendered
+// as the JSON values a skill's entry carries over MCP (the skills extension,
+// SEP-2640: a host compares the entry against the SKILL.md it reads, field
+// by field, and refuses the skill on any difference). False when it can't be
+// carried unchanged: not a mapping, a key that isn't a string, a value YAML
+// tags as something JSON has no form for (a timestamp, binary), a key twice,
+// or an alias. Such a skill isn't served over that extension, rather than
+// served with front matter that differs from its SKILL.md.
+func parseFront(b []byte) (map[string]any, bool) {
+	front, ok := frontMatter(b)
+	if !ok {
+		return nil, false
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(front), &doc); err != nil {
+		return nil, false
+	}
+	v, ok := frontJSON(&doc)
+	if !ok {
+		return nil, false
+	}
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	return m, true
+}
+
+// frontJSON is a YAML node as JSON values, or false for a node JSON has no
+// value for.
+func frontJSON(n *yaml.Node) (any, bool) {
+	switch n.Kind {
+	case yaml.DocumentNode:
+		if len(n.Content) != 1 {
+			return nil, false
+		}
+		return frontJSON(n.Content[0])
+	case yaml.MappingNode:
+		if n.ShortTag() != "!!map" {
+			return nil, false
+		}
+		out := make(map[string]any, len(n.Content)/2)
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k, v := n.Content[i], n.Content[i+1]
+			// a key that isn't a string has no JSON form, and a merge key
+			// (<<) is fields under another name: both would give an entry
+			// that differs from the front matter
+			if k.Kind != yaml.ScalarNode || k.ShortTag() != "!!str" {
+				return nil, false
+			}
+			if _, twice := out[k.Value]; twice {
+				return nil, false
+			}
+			j, ok := frontJSON(v)
+			if !ok {
+				return nil, false
+			}
+			out[k.Value] = j
+		}
+		return out, true
+	case yaml.SequenceNode:
+		if n.ShortTag() != "!!seq" {
+			return nil, false
+		}
+		out := make([]any, 0, len(n.Content))
+		for _, c := range n.Content {
+			j, ok := frontJSON(c)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, j)
+		}
+		return out, true
+	case yaml.ScalarNode:
+		switch n.ShortTag() {
+		case "!!str":
+			return n.Value, true
+		case "!!null":
+			return nil, true
+		case "!!bool":
+			var v bool
+			if err := n.Decode(&v); err != nil {
+				return nil, false
+			}
+			return v, true
+		case "!!int":
+			var v int64
+			if err := n.Decode(&v); err != nil {
+				return nil, false
+			}
+			return v, true
+		case "!!float":
+			var v float64
+			if err := n.Decode(&v); err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				// JSON has no NaN or infinity
+				return nil, false
+			}
+			return v, true
+		}
+		return nil, false
+	}
+	return nil, false
 }
 
 var unsafe = lazyre.New(`[^A-Za-z0-9_-]+`)

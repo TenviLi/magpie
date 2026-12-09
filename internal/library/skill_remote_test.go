@@ -3,6 +3,7 @@ package library
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -88,5 +89,39 @@ func TestRemoteSkills(t *testing.T) {
 		if _, _, found := (theHub{}).RemoteSkill("claude", name); found {
 			t.Errorf("claude given %s", name)
 		}
+	}
+}
+
+// RemoteSkill carries the SKILL.md's front matter as its author wrote it, for
+// the MCP skills extension (SEP-2640), and nil for a skill whose front matter
+// JSON can't carry unchanged: that skill is still given, and the extension
+// alone leaves it out.
+func TestRemoteSkillCarriesItsFrontMatterAsWritten(t *testing.T) {
+	h := sandbox(t)
+	src := filepath.Join(h, "src")
+	write(t, filepath.Join(src, "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Ships  the site\nlicense: Apache-2.0\n---\n\nRun it.\n")
+	write(t, filepath.Join(src, "dated", "SKILL.md"), "---\nname: dated\ndescription: Read on a day\nwhen: 2026-01-01\n---\n")
+	ok(t)(InstallSkills(src, []string{"deploy", "dated"}, []string{"claude"}))
+
+	k, _, found := (theHub{}).RemoteSkill("claude", "deploy")
+	if !found {
+		t.Fatal("deploy isn't given")
+	}
+	want := map[string]any{"name": "deploy", "description": "Ships  the site", "license": "Apache-2.0"}
+	if !reflect.DeepEqual(k.Frontmatter, want) {
+		t.Fatalf("deploy's front matter = %#v, want %#v", k.Frontmatter, want)
+	}
+	// the description the library reads of it is the tidied one, which the
+	// extension must not use
+	if k.About != "Ships the site" {
+		t.Errorf("About = %q", k.About)
+	}
+
+	dated, _, found := (theHub{}).RemoteSkill("claude", "dated")
+	if !found || dated.About != "Read on a day" {
+		t.Fatalf("dated = %+v, %v", dated, found)
+	}
+	if dated.Frontmatter != nil {
+		t.Errorf("dated's front matter was carried as %#v", dated.Frontmatter)
 	}
 }
